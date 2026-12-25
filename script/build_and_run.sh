@@ -56,7 +56,7 @@ if [[ -f "$ROOT_DIR/Assets/AppIcon.icns" ]]; then
   cp "$ROOT_DIR/Assets/AppIcon.icns" "$APP_RESOURCES/AppIcon.icns"
 fi
 
-for asset_img in "$ROOT_DIR"/Assets/EmptyRecentProjects*.* "$ROOT_DIR"/Assets/EmptyState*.* "$ROOT_DIR"/Assets/empty_recent_projects*.*; do
+for asset_img in "$ROOT_DIR"/Assets/EmptyRecentProjects*.* "$ROOT_DIR"/Assets/EmptyState*.* "$ROOT_DIR"/Assets/empty_recent_projects*.* "$ROOT_DIR"/Assets/HomeDrop*.*; do
   if [[ -f "$asset_img" ]]; then
     cp "$asset_img" "$APP_RESOURCES/"
   fi

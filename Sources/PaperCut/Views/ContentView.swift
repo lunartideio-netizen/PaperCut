@@ -4,20 +4,17 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
-private enum EmptyStateIllustrationCache {
-    private static var loaded: [Bool: NSImage?] = [:]
+private enum HomeArtworkCache {
+    private static var cache: [String: NSImage?] = [:]
 
-    static func image(isDark: Bool) -> NSImage? {
-        if let cached = loaded[isDark] {
+    private static func load(key: String, candidates: [String]) -> NSImage? {
+        if let cached = cache[key] {
             return cached
         }
-        let candidateNames = isDark
-            ? ["EmptyRecentProjectsDark", "EmptyRecentProjects", "EmptyState"]
-            : ["EmptyRecentProjects", "EmptyState", "empty_recent_projects"]
-        let candidateExts = ["png", "webp", "jpg", "jpeg"]
+        let exts = ["png", "webp", "jpg", "jpeg"]
         var found: NSImage?
-        outer: for name in candidateNames {
-            for ext in candidateExts {
+        outer: for name in candidates {
+            for ext in exts {
                 if let bundleURL = Bundle.main.url(forResource: name, withExtension: ext),
                    let img = NSImage(contentsOf: bundleURL) {
                     found = img
@@ -25,8 +22,31 @@ private enum EmptyStateIllustrationCache {
                 }
             }
         }
-        loaded[isDark] = found
+        cache[key] = found
         return found
+    }
+
+    static func emptyRecent(isDark: Bool) -> NSImage? {
+        load(
+            key: isDark ? "empty_dark" : "empty_light",
+            candidates: isDark
+                ? ["EmptyRecentProjectsDark", "EmptyRecentProjects", "EmptyState"]
+                : ["EmptyRecentProjects", "EmptyState", "empty_recent_projects"]
+        )
+    }
+
+    static func dropIdle(isDark: Bool) -> NSImage? {
+        load(
+            key: isDark ? "drop_idle_dark" : "drop_idle_light",
+            candidates: isDark ? ["HomeDropIdleDark", "HomeDropIdle"] : ["HomeDropIdle"]
+        )
+    }
+
+    static func dropActive(isDark: Bool) -> NSImage? {
+        load(
+            key: isDark ? "drop_active_dark" : "drop_active_light",
+            candidates: isDark ? ["HomeDropActiveDark", "HomeDropActive"] : ["HomeDropActive"]
+        )
     }
 }
 
@@ -36,6 +56,7 @@ public struct ContentView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted: Bool = false
+    @State private var isDropHovered: Bool = false
     @State private var projectPendingDelete: SavedProjectSummary?
 
     public init(store: EditorStore) {
@@ -378,18 +399,13 @@ public struct ContentView: View {
                     .font(.system(size: 17))
                     .foregroundStyle(palette.accent)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("「\(store.selectedEngine.toolbarShortName)」尚未下载到本地")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.inkPrimary)
-                    Text("\(store.selectedEngine.approxDownloadSizeDescription)，下载前将由你选择保存目录（推荐外置硬盘）。")
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.inkSecondary)
-                }
+                Text("\(store.selectedEngine.toolbarShortName) · 未下载（\(store.selectedEngine.approxDownloadSizeDescription)）")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(palette.inkPrimary)
 
                 Spacer()
 
-                Button(store.selectedEngine.requiresExternalStorage ? "选择目录并下载…" : "下载系统离线语音包") {
+                Button("下载") {
                     store.startModelDownload()
                 }
                 .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: true))
@@ -532,86 +548,111 @@ public struct ContentView: View {
         }
     }
 
-    // MARK: - 3. 专业创作者首页（纯拖入/选片入口 + 最近粗剪工程列表）
+    // MARK: - 3. 首页（无缝同底色双态插画导入区 + 最近粗剪工程列表）
 
     private var emptyDropZoneCanvas: some View {
-        ScrollView {
-            VStack(spacing: 26) {
-                VStack(spacing: 18) {
-                    ZStack {
-                        Circle()
-                            .fill(palette.surfaceElevated)
-                            .frame(width: 60, height: 60)
-                        Image(systemName: "doc.text.below.ecg")
-                            .font(.system(size: 25, weight: .medium))
-                            .foregroundStyle(palette.accent)
-                    }
+        let showActiveArtwork = isDropHovered || isDropTargeted || store.isProcessingMedia
 
-                    Text(
-                        store.pendingImportFilename.map { "正在载入「\($0)」" }
-                            ?? "拖入口播视频或音频开始粗剪"
-                    )
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(palette.inkPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+        return ScrollView {
+            VStack(spacing: 34) {
+                VStack(spacing: 14) {
+                    Button {
+                        if !store.isProcessingMedia {
+                            store.promptOpenMediaPanel()
+                        }
+                    } label: {
+                        ZStack {
+                            if let idleImg = HomeArtworkCache.dropIdle(isDark: palette.isDark) {
+                                Image(nsImage: idleImg)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .antialiased(true)
+                                    .scaledToFit()
+                                    .frame(maxWidth: 224, maxHeight: 176)
+                                    .opacity(showActiveArtwork ? 0 : 1)
+                                    .scaleEffect(showActiveArtwork ? 0.96 : 1.0)
+                            } else {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 32, weight: .light))
+                                    .foregroundStyle(palette.inkSecondary)
+                                    .opacity(showActiveArtwork ? 0 : 1)
+                            }
+
+                            if let activeImg = HomeArtworkCache.dropActive(isDark: palette.isDark) {
+                                Image(nsImage: activeImg)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .antialiased(true)
+                                    .scaledToFit()
+                                    .frame(maxWidth: 204, maxHeight: 176)
+                                    .opacity(showActiveArtwork ? 1 : 0)
+                                    .scaleEffect(showActiveArtwork ? 1.03 : 0.96)
+                            } else {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 34, weight: .regular))
+                                    .foregroundStyle(palette.accent)
+                                    .opacity(showActiveArtwork ? 1 : 0)
+                            }
+                        }
+                        .frame(maxWidth: 520, minHeight: 196)
+                        .contentShape(Rectangle())
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(
+                                    isDropTargeted ? palette.accentBorder : Color.clear,
+                                    lineWidth: 1.5
+                                )
+                        )
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: showActiveArtwork)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isProcessingMedia)
+                    .onHover { hovering in
+                        isDropHovered = hovering
+                        if hovering {
+                            NSCursor.pointingHand.push()
+                        } else {
+                            NSCursor.pop()
+                        }
+                    }
+                    .onDisappear {
+                        if isDropHovered {
+                            isDropHovered = false
+                            NSCursor.pop()
+                        }
+                    }
+                    .accessibilityLabel("导入视频或音频素材")
 
                     if store.isProcessingMedia {
-                        VStack(spacing: 12) {
+                        VStack(spacing: 10) {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .controlSize(.small)
                                 Text(store.processingStatusText)
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(.system(size: 12.5, weight: .medium))
                                     .foregroundStyle(palette.inkPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
                             ProgressView(value: store.processingProgress)
                                 .tint(palette.accent)
-                                .frame(width: 280)
+                                .frame(width: 240)
 
-                            Button("取消导入") {
+                            Button("取消") {
                                 store.cancelMediaImport()
                             }
                             .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: false))
                         }
-                        .padding(.top, 4)
-                    } else {
-                        Button {
-                            store.promptOpenMediaPanel()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "plus.rectangle.on.folder.fill")
-                                Text("选择视频 / 音频 (⌘O)")
-                            }
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(palette.onAccent)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 10)
-                            .background(palette.accentFill, in: RoundedRectangle(cornerRadius: 8))
-                        }
-                        .buttonStyle(.plain)
                     }
                 }
                 .frame(maxWidth: 680)
-                .padding(.horizontal, 40)
-                .padding(.vertical, 42)
-                .background(
-                    RoundedRectangle(cornerRadius: 14)
-                        .fill(palette.surfaceCard)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14)
-                        .strokeBorder(
-                            isDropTargeted ? palette.accent : palette.controlBorder,
-                            style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: [7, 5])
-                        )
-                )
 
                 recentProjectsSection
                     .frame(maxWidth: 680)
             }
             .padding(.horizontal, 36)
-            .padding(.vertical, 40)
+            .padding(.top, 36)
+            .padding(.bottom, 40)
             .frame(maxWidth: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -636,7 +677,7 @@ public struct ContentView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "externaldrive")
                                 .font(.system(size: 11))
-                            Text("自动保存库：\(store.resolvedProjectsRootDirectory.path)")
+                            Text(store.resolvedProjectsRootDirectory.path)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
@@ -661,7 +702,7 @@ public struct ContentView: View {
     /// 无工程记录时的空状态（静态缓存图片，零重复磁盘解码）
     private var emptyRecentProjectsState: some View {
         VStack(spacing: 14) {
-            if let customImage = EmptyStateIllustrationCache.image(isDark: palette.isDark) {
+            if let customImage = HomeArtworkCache.emptyRecent(isDark: palette.isDark) {
                 Image(nsImage: customImage)
                     .resizable()
                     .interpolation(.high)

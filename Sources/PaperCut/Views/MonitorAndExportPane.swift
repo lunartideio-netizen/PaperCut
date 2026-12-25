@@ -84,7 +84,7 @@ public struct MonitorAndExportPane: View {
                         Image(systemName: "waveform.circle.fill")
                             .font(.system(size: 42))
                             .foregroundStyle(palette.accent)
-                        Text("纯音频口播素材")
+                        Text("纯音频")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(palette.monitorMuted)
                     }
@@ -299,7 +299,7 @@ public struct MonitorAndExportPane: View {
                         Circle()
                             .fill(store.resolvedJianyingDraftRoot != nil ? Color(hex: 0x69C177) : Color(hex: 0xF48455))
                             .frame(width: 6, height: 6)
-                        Text(store.resolvedJianyingDraftRoot != nil ? "剪映草稿库已连接" : "点击指定剪映草稿库")
+                        Text(store.resolvedJianyingDraftRoot != nil ? "剪映已连接" : "剪映未连接")
                             .lineLimit(1)
                     }
                     .font(.system(size: 11))
@@ -366,7 +366,7 @@ public struct MonitorAndExportPane: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         ProgressView().controlSize(.small)
-                        Text("正在硬件编码另存粗剪视频与 SRT…")
+                        Text("正在导出…")
                             .font(.system(size: 12))
                             .foregroundStyle(palette.monitorText)
                             .lineLimit(1)

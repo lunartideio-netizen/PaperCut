@@ -253,7 +253,7 @@ public struct TranscriptEditorPane: View {
     private var silenceTuningPopoverContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("口播切气口节奏")
+                Text("切气口")
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
                 Spacer()
@@ -292,7 +292,6 @@ public struct TranscriptEditorPane: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .help(preset.detailLabel)
                 }
             }
 
@@ -361,12 +360,12 @@ public struct TranscriptEditorPane: View {
 
     private var subtitleLayoutPopoverContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("字幕排版与跟随")
+            Text("字幕排版")
                 .font(.system(size: 12.5, weight: .bold))
                 .foregroundStyle(palette.inkPrimary)
 
             VStack(alignment: .leading, spacing: 5) {
-                Text("标点清洗策略")
+                Text("标点")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(palette.inkSecondary)
                 Picker("", selection: $store.subtitleSettings.punctuationPolicy) {
@@ -380,16 +379,9 @@ public struct TranscriptEditorPane: View {
             }
 
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("单行上限字数")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(palette.inkPrimary)
-                    if let meta = store.metadata {
-                        Text(meta.hasVideoTrack ? (meta.isVertical ? "当前画幅 9:16 竖屏" : "当前画幅 16:9 横屏") : "当前素材为纯音频")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(palette.inkMuted)
-                    }
-                }
+                Text("每行字数")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.inkPrimary)
                 Spacer()
                 Text("\(store.subtitleSettings.maxCharsPerLine) 字")
                     .font(.system(size: 12, weight: .semibold).monospacedDigit())
@@ -402,7 +394,7 @@ public struct TranscriptEditorPane: View {
             Divider()
 
             Toggle(isOn: $store.autoScrollTranscript) {
-                Text("播放时自动滚屏跟随高亮")
+                Text("自动滚屏")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(palette.inkPrimary)
             }
@@ -424,7 +416,7 @@ public struct TranscriptEditorPane: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.inkMuted)
-                TextField("查找错字或口癖…", text: $store.findQuery)
+                TextField("查找", text: $store.findQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundStyle(palette.inkPrimary)
@@ -442,7 +434,7 @@ public struct TranscriptEditorPane: View {
                 .foregroundStyle(palette.inkMuted)
                 .fixedSize()
 
-            TextField("替换为（留空即软删）", text: $store.replaceQuery)
+            TextField("替换", text: $store.replaceQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
                 .foregroundStyle(palette.inkPrimary)
@@ -715,14 +707,14 @@ public struct TranscriptEditorPane: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(
                     store.editingTargetWordIDs.count > 1
-                        ? "合并修改已选 \(store.editingTargetWordIDs.count) 词（留空确定即批量软删）"
-                        : "修改字幕文字（留空确定即软删）"
+                        ? "合并修改 \(store.editingTargetWordIDs.count) 词"
+                        : "修改文本"
                 )
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(palette.inkSecondary)
 
                 HStack(spacing: 6) {
-                    TextField("输入修正后的文本", text: $store.editingWordDraft)
+                    TextField("文本", text: $store.editingWordDraft)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                         .foregroundStyle(palette.inkPrimary)
@@ -814,13 +806,13 @@ public struct TranscriptEditorPane: View {
 
     private var emptyTranscriptHintView: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("尚未生成逐字稿")
+            Text("暂无逐字稿")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(palette.inkPrimary)
 
             switch store.modelState {
             case .ready:
-                Button("使用「\(store.selectedEngine.toolbarShortName)」开始转写") {
+                Button("开始转写") {
                     store.retranscribeCurrentMedia()
                 }
                 .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: true))
@@ -828,14 +820,15 @@ public struct TranscriptEditorPane: View {
             case .downloading(let progress, let statusText):
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("\(statusText) (\(Int((progress * 100).rounded()))%)，完成后将自动开始转写")
+                    Text("\(statusText) (\(Int((progress * 100).rounded()))%)")
                         .font(.system(size: 12.5))
                         .foregroundStyle(palette.inkSecondary)
                 }
             default:
-                Text("请点击顶部「下载」或打开「设置 (⌘,)」切换至已就绪的本地语音模型。")
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.inkSecondary)
+                SettingsLink {
+                    Text("前往设置")
+                }
+                .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: false))
             }
         }
         .padding(20)

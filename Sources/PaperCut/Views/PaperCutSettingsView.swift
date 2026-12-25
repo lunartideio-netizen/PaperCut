@@ -2,7 +2,7 @@ import AppKit
 import PaperCutCore
 import SwiftUI
 
-/// 独立 macOS 偏好设置窗口（⌘,）：统一收拢语音模型、外置目录、剪映草稿库与口癖词库等低频配置
+/// 独立 macOS 偏好设置窗口（⌘,）：极简纯配置界面，零解释废话
 public struct PaperCutSettingsView: View {
     @Bindable var store: EditorStore
     private let onBringMainWindowFront: (() -> Void)?
@@ -22,14 +22,14 @@ public struct PaperCutSettingsView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 18) {
                 speechEngineSection
                 storageAndJianyingSection
                 fillerVocabularySection
             }
-            .padding(22)
+            .padding(20)
         }
-        .frame(width: 600, height: 500)
+        .frame(width: 560, height: 416)
         .background(palette.surfaceCard)
         .preferredColorScheme(store.appearanceMode.preferredColorScheme)
         .task {
@@ -48,12 +48,12 @@ public struct PaperCutSettingsView: View {
         }
     }
 
-    // MARK: - 1. 本地离线语音模型
+    // MARK: - 1. 语音模型
 
     private var speechEngineSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("本地离线语音模型")
+                Text("语音模型")
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(palette.inkSecondary)
 
@@ -63,7 +63,7 @@ public struct PaperCutSettingsView: View {
                     if store.isProcessingMedia {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.mini)
-                            Text("正在转写 \(Int((store.processingProgress * 100).rounded()))%")
+                            Text("\(Int((store.processingProgress * 100).rounded()))%")
                                 .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                                 .foregroundStyle(palette.accentText)
                         }
@@ -75,7 +75,7 @@ public struct PaperCutSettingsView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.clockwise")
                                     .font(.system(size: 10.5, weight: .semibold))
-                                Text("用当前模型重转写 (⇧⌘R)")
+                                Text("重新转写")
                             }
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.accentText)
@@ -119,11 +119,11 @@ public struct PaperCutSettingsView: View {
                 .background(palette.canvasBg, in: RoundedRectangle(cornerRadius: 8))
             } else if case .needsDownload = store.modelState {
                 HStack {
-                    Text("「\(store.selectedEngine.toolbarShortName)」尚未下载（\(store.selectedEngine.approxDownloadSizeDescription)）")
+                    Text("\(store.selectedEngine.toolbarShortName) · 未下载（\(store.selectedEngine.approxDownloadSizeDescription)）")
                         .font(.system(size: 11.5))
                         .foregroundStyle(palette.inkSecondary)
                     Spacer()
-                    Button("选择目录并下载…") {
+                    Button("下载") {
                         store.startModelDownload()
                     }
                     .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: true))
@@ -137,11 +137,12 @@ public struct PaperCutSettingsView: View {
     private func engineCard(_ kind: SpeechEngineKind) -> some View {
         let isSelected = (store.selectedEngine == kind)
         let isReady = store.engineReadiness[kind] ?? !kind.requiresExternalStorage
+        let statusLabel = kind.requiresExternalStorage ? (isReady ? "已就绪" : "未下载") : "内置"
 
         return Button {
             store.selectSpeechEngine(kind)
         } label: {
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Text(kind.toolbarShortName)
                         .font(.system(size: 12.5, weight: .bold))
@@ -155,22 +156,17 @@ public struct PaperCutSettingsView: View {
                     }
                 }
 
-                Text(engineSubtitle(kind))
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.inkSecondary)
-                    .lineLimit(1)
-
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Circle()
                         .fill(isReady ? palette.success : palette.accentText)
                         .frame(width: 5.5, height: 5.5)
-                    Text(kind.requiresExternalStorage ? (isReady ? "已就绪 (外置盘)" : "需授权下载") : "系统内置")
-                        .font(.system(size: 10.5, weight: .medium))
+                    Text(statusLabel)
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(isReady ? palette.success : palette.accentText)
                 }
-                .padding(.top, 2)
             }
-            .padding(11)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 9)
@@ -182,50 +178,42 @@ public struct PaperCutSettingsView: View {
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(kind.toolbarShortName)，\(engineSubtitle(kind))，\(isReady ? "已就绪" : "需授权下载")")
+        .accessibilityLabel("\(kind.toolbarShortName)，\(statusLabel)")
     }
 
-    private func engineSubtitle(_ kind: SpeechEngineKind) -> String {
-        switch kind {
-        case .senseVoice: return "推荐主力 · 极速中文口播"
-        case .whisperTurbo: return "中英混杂 / 术语更准"
-        case .appleNative: return "零外置体积 · 系统兜底"
-        }
-    }
-
-    // MARK: - 2. 存储目录与剪映连接
+    // MARK: - 2. 存储与剪映
 
     private var storageAndJianyingSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("存储目录与剪映连接（零占用主硬盘）")
+            Text("存储与剪映")
                 .font(.system(size: 12.5, weight: .bold))
                 .foregroundStyle(palette.inkSecondary)
 
             VStack(spacing: 8) {
                 pathRow(
-                    title: "外置离线模型目录",
+                    title: "模型目录",
                     statusBadge: nil,
-                    path: store.resolvedExternalModelsDirectory?.path ?? "未授权（点击指定外置目录）",
-                    buttonTitle: "更改…"
+                    path: store.resolvedExternalModelsDirectory?.path ?? "未设置",
+                    buttonTitle: "更改"
                 ) {
                     _ = store.promptChooseExternalModelsDirectory()
                 }
 
                 pathRow(
-                    title: "工程自动保存库",
+                    title: "工程目录",
                     statusBadge: nil,
                     path: store.resolvedProjectsRootDirectory.path,
-                    buttonTitle: "更改…"
+                    buttonTitle: "更改"
                 ) {
                     _ = store.promptChooseProjectsRootDirectory()
                 }
 
                 pathRow(
-                    title: "剪映专业版草稿库",
-                    statusBadge: store.resolvedJianyingDraftRoot != nil ? "已连接" : "未检测到",
+                    title: "剪映草稿库",
+                    statusBadge: store.resolvedJianyingDraftRoot != nil ? "已连接" : "未连接",
                     statusConnected: store.resolvedJianyingDraftRoot != nil,
-                    path: store.resolvedJianyingDraftRoot?.path ?? "点击手动选择 com.lveditor.draft 目录",
-                    buttonTitle: "更换…"
+                    path: store.resolvedJianyingDraftRoot?.path ?? "未设置",
+                    buttonTitle: "更改"
                 ) {
                     _ = store.promptChooseJianyingDraftRoot()
                 }
@@ -274,12 +262,12 @@ public struct PaperCutSettingsView: View {
         .background(palette.canvasBg, in: RoundedRectangle(cornerRadius: 8))
     }
 
-    // MARK: - 3. 自定义口癖词库
+    // MARK: - 3. 口癖词库
 
     private var fillerVocabularySection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("自定义口癖自动标删词库（逗号分隔）")
+                Text("口癖词库")
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(palette.inkSecondary)
 
@@ -301,7 +289,7 @@ public struct PaperCutSettingsView: View {
             }
 
             HStack(spacing: 8) {
-                TextField("呃，啊，嗯，那个，就是说", text: $fillerWordsDraft)
+                TextField("呃，啊，嗯，那个", text: $fillerWordsDraft)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .foregroundStyle(palette.inkPrimary)
