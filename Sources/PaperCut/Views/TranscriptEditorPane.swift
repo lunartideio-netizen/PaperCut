@@ -9,8 +9,8 @@ public struct TranscriptEditorPane: View {
 
     @State private var wordFrames: [UUID: CGRect] = [:]
     @State private var isDraggingSelection: Bool = false
-    @State private var isFillerPopoverPresented: Bool = false
-    @State private var fillerWordsDraft: String = ""
+    @State private var isSilencePopoverPresented: Bool = false
+    @State private var isSubtitlePopoverPresented: Bool = false
 
     nonisolated private static let manuscriptSpaceName = "PaperCutManuscriptSpace"
 
@@ -21,11 +21,7 @@ public struct TranscriptEditorPane: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            editorialSubToolbar
-
-            if !store.words.isEmpty {
-                autoCleanReviewBar
-            }
+            unifiedManuscriptBar
 
             if store.isFindReplaceVisible {
                 findAndReplaceBar
@@ -34,315 +30,349 @@ public struct TranscriptEditorPane: View {
             ZStack(alignment: .bottom) {
                 manuscriptScrollArea
 
-                floatingSilenceControlBar
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 14)
+                if !store.selectedWordIDs.isEmpty {
+                    floatingSelectionActionBar
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 18)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .animation(.easeOut(duration: 0.16), value: store.selectedWordIDs.isEmpty)
         }
         .background(palette.canvasBg)
     }
 
-    // MARK: - 1. 顶部文稿精修工具条（零教学废话，980×640 窄窗严格单行）
+    // MARK: - 1. 左侧唯一 1 行精简工具条（切气口 · 切 NG · 切口癖 · 核对 | 字幕排版气泡 · 精简统计）
 
-    private var editorialSubToolbar: some View {
+    private var unifiedManuscriptBar: some View {
         HStack(spacing: 7) {
-            Menu {
-                ForEach(PunctuationPolicy.allCases, id: \.self) { policy in
-                    Button {
-                        store.subtitleSettings.punctuationPolicy = policy
-                    } label: {
-                        if store.subtitleSettings.punctuationPolicy == policy {
-                            Label(policy.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(policy.displayName)
-                        }
-                    }
+            // 三连清洗 1：切气口 + 节奏预设气泡
+            HStack(spacing: 0) {
+                Button {
+                    store.setAllSilencesCut(!store.silenceSettings.autoCutSilences)
+                } label: {
+                    Image(systemName: store.silenceSettings.autoCutSilences ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.leading, 8)
+                        .padding(.trailing, 4)
+                        .padding(.vertical, 5)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("一键开关自动切气口")
+
+                Button {
+                    isSilencePopoverPresented.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(store.silenceSettings.autoCutSilences ? "切气口 · \(store.currentSilencePresetLabel)" : "切气口")
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                            .opacity(0.7)
+                    }
+                    .padding(.trailing, 8)
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("切换紧凑 / 标准 / 宽松气口预设或微调声学参数")
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(store.silenceSettings.autoCutSilences ? palette.accent : palette.inkSecondary)
+            .background(
+                store.silenceSettings.autoCutSilences ? palette.accentSoft : palette.surfaceElevated,
+                in: Capsule()
+            )
+            .fixedSize()
+            .popover(isPresented: $isSilencePopoverPresented, arrowEdge: .bottom) {
+                silenceTuningPopoverContent
+            }
+
+            if !store.words.isEmpty {
+                // 三连清洗 2：切 NG
+                Button {
+                    store.setAutoCutRetakes(!store.autoCleanSettings.autoCutRetakes)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: store.autoCleanSettings.autoCutRetakes ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("切 NG (\(store.totalRetakeTagCount))")
+                            .lineLimit(1)
+                    }
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(store.autoCleanSettings.autoCutRetakes ? palette.accent : palette.inkSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        store.autoCleanSettings.autoCutRetakes ? palette.accentSoft : palette.surfaceElevated,
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help("一键开关自动识别到的 NG 重说句切除（不影响手动删词）")
+
+                // 三连清洗 3：切口癖
+                Button {
+                    store.setAutoCutFillers(!store.autoCleanSettings.autoCutFillers)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: store.autoCleanSettings.autoCutFillers ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("切口癖 (\(store.totalFillerTagCount))")
+                            .lineLimit(1)
+                    }
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(store.autoCleanSettings.autoCutFillers ? palette.accent : palette.inkSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        store.autoCleanSettings.autoCutFillers ? palette.accentSoft : palette.surfaceElevated,
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help("一键开关口癖语气词自动切除（可在 ⌘, 偏好设置自定义词库）")
+
+                if !store.autoCutReviewRanges.isEmpty {
+                    HStack(spacing: 2) {
+                        Button {
+                            store.jumpToAutoCutReview(step: -1)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 10, weight: .bold))
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("跳到上一处自动标删切点试听")
+
+                        Text("核对 \(min(store.reviewJumpCursor + 1, store.autoCutReviewRanges.count))/\(store.autoCutReviewRanges.count)")
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(palette.inkSecondary)
+
+                        Button {
+                            store.jumpToAutoCutReview(step: 1)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .bold))
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("跳到下一处自动标删切点试听")
+                    }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(palette.surfaceElevated, in: Capsule())
+                    .fixedSize()
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            // 字幕排版收拢气泡（标点规则 + 每行字数 + 播放自动滚屏跟随）
+            Button {
+                isSubtitlePopoverPresented.toggle()
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: "captions.bubble")
-                    Text(store.subtitleSettings.punctuationPolicy.toolbarShortLabel)
+                    Text("字幕排版 · \(store.subtitleSettings.maxCharsPerLine)字")
                         .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(palette.inkMuted)
                 }
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                 .foregroundStyle(palette.inkPrimary)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 6))
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("标点规则：\(store.subtitleSettings.punctuationPolicy.displayName)")
-
-            HStack(spacing: 5) {
-                if let meta = store.metadata {
-                    Text(meta.hasVideoTrack ? (meta.isVertical ? "9:16" : "16:9") : "音频")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkSecondary)
-                }
-                Text("\(store.subtitleSettings.maxCharsPerLine)字/行")
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(palette.inkPrimary)
-                Stepper(
-                    "",
-                    value: $store.subtitleSettings.maxCharsPerLine,
-                    in: 6...32
-                )
-                .labelsHidden()
-                .controlSize(.small)
-            }
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 6))
-
-            Button {
-                withAnimation(.easeOut(duration: 0.15)) {
-                    store.isFindReplaceVisible.toggle()
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "magnifyingglass")
-                    Text("替换")
-                        .lineLimit(1)
-                }
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(store.isFindReplaceVisible ? palette.accent : palette.inkPrimary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(
-                    store.isFindReplaceVisible ? palette.accentSoft : palette.surfaceElevated,
-                    in: RoundedRectangle(cornerRadius: 6)
-                )
-            }
             .buttonStyle(.plain)
             .fixedSize()
-            .help("全局查找替换或批量软删 (⌘F)")
-
-            Button {
-                store.autoScrollTranscript.toggle()
-            } label: {
-                Image(systemName: "arrow.up.and.down.text.horizontal")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(store.autoScrollTranscript ? palette.accent : palette.inkSecondary)
-                    .frame(width: 26, height: 25)
-                    .background(
-                        store.autoScrollTranscript ? palette.accentSoft : palette.surfaceElevated,
-                        in: RoundedRectangle(cornerRadius: 6)
-                    )
+            .popover(isPresented: $isSubtitlePopoverPresented, arrowEdge: .bottom) {
+                subtitleLayoutPopoverContent
             }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help(store.autoScrollTranscript ? "播放自动滚屏跟随：已开启" : "播放自动滚屏跟随：已关闭")
-
-            Spacer(minLength: 4)
-
-            if !store.selectedWordIDs.isEmpty {
-                HStack(spacing: 5) {
-                    Text("\(store.selectedWordIDs.count)词")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkSecondary)
-                        .lineLimit(1)
-                        .fixedSize()
-
-                    Button(store.selectedWordIDs.count > 1 ? "合并改字" : "改字") {
-                        store.beginEditingSelectedWords()
-                    }
-                    .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: false))
-                    .help("双击词或按 Return (↩) 原地合并修改文本")
-
-                    Button("断句 ↵") {
-                        store.toggleManualLineBreakOnSelection()
-                    }
-                    .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: false))
-                    .help("在此词后插入/取消强制字幕分行 (⌥↩)")
-
-                    Button("软删") {
-                        store.softDeleteSelectedWords()
-                    }
-                    .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: true))
-                    .help("软删除选中词 (Delete)")
-
-                    Button("恢复") {
-                        store.restoreSelectedWords()
-                    }
-                    .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: false))
-                }
-                .fixedSize()
-            }
-
-            HStack(spacing: 2) {
-                Button {
-                    store.undo()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(store.canUndo ? palette.inkPrimary : palette.inkMuted)
-                .disabled(!store.canUndo)
-                .help("撤销 (⌘Z)")
-
-                Button {
-                    store.redo()
-                } label: {
-                    Image(systemName: "arrow.uturn.forward")
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(store.canRedo ? palette.inkPrimary : palette.inkMuted)
-                .disabled(!store.canRedo)
-                .help("重做 (⇧⌘Z)")
-            }
-            .fixedSize()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(palette.hairline).frame(height: 1)
-        }
-    }
-
-    // MARK: - 2. NG 重说句 & 口癖自动标删审阅条
-
-    private var autoCleanReviewBar: some View {
-        HStack(spacing: 8) {
-            Button {
-                store.setAutoCutRetakes(!store.autoCleanSettings.autoCutRetakes)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: store.autoCleanSettings.autoCutRetakes ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("切 NG (\(store.totalRetakeTagCount))")
-                        .lineLimit(1)
-                }
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(store.autoCleanSettings.autoCutRetakes ? palette.accent : palette.inkSecondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    store.autoCleanSettings.autoCutRetakes ? palette.accentSoft : palette.surfaceElevated,
-                    in: Capsule()
-                )
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("一键开关自动识别到的 NG 重说句切除（不影响手动删词）")
-
-            Button {
-                store.setAutoCutFillers(!store.autoCleanSettings.autoCutFillers)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: store.autoCleanSettings.autoCutFillers ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("切口癖 (\(store.totalFillerTagCount))")
-                        .lineLimit(1)
-                }
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(store.autoCleanSettings.autoCutFillers ? palette.accent : palette.inkSecondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    store.autoCleanSettings.autoCutFillers ? palette.accentSoft : palette.surfaceElevated,
-                    in: Capsule()
-                )
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("一键开关口癖语气词自动切除")
-
-            Button {
-                fillerWordsDraft = store.autoCleanSettings.fillerWords.joined(separator: "，")
-                isFillerPopoverPresented = true
-            } label: {
-                Text("词库")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.inkSecondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(palette.surfaceElevated, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .popover(isPresented: $isFillerPopoverPresented, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("自定义口癖词库（用逗号分隔）")
-                        .font(.system(size: 12, weight: .semibold))
-                    TextField("呃，啊，嗯，那个，就是说", text: $fillerWordsDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 260)
-                        .onSubmit {
-                            store.updateCustomFillerWords(from: fillerWordsDraft)
-                            isFillerPopoverPresented = false
-                        }
-                    HStack {
-                        Button("恢复默认") {
-                            fillerWordsDraft = AutoCleanSettings.defaultFillerWords.joined(separator: "，")
-                        }
-                        .font(.system(size: 11))
-                        Spacer()
-                        Button("应用") {
-                            store.updateCustomFillerWords(from: fillerWordsDraft)
-                            isFillerPopoverPresented = false
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(palette.accent)
-                    }
-                }
-                .padding(12)
-            }
-
-            if !store.autoCutReviewRanges.isEmpty {
-                HStack(spacing: 2) {
-                    Button {
-                        store.jumpToAutoCutReview(step: -1)
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 10, weight: .bold))
-                            .frame(width: 20, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                    .help("跳到上一处自动标删切点试听")
-
-                    Text("核对 \(min(store.reviewJumpCursor + 1, store.autoCutReviewRanges.count))/\(store.autoCutReviewRanges.count)")
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.inkSecondary)
-
-                    Button {
-                        store.jumpToAutoCutReview(step: 1)
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .frame(width: 20, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                    .help("跳到下一处自动标删切点试听")
-                }
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(palette.surfaceElevated, in: Capsule())
-                .fixedSize()
-            }
-
-            Spacer(minLength: 4)
+            .help("调整字幕标点策略、每行字数上限与播放自动滚屏")
 
             if store.deletedWordCount > 0 || store.activeCutSilenceCount > 0 {
                 Text("切 \(store.activeCutSilenceCount) 气口 · 删 \(store.deletedWordCount) 词")
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(palette.inkSecondary)
+                    .foregroundStyle(palette.inkMuted)
                     .lineLimit(1)
                     .fixedSize()
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 16)
+        .frame(height: 42)
         .background(palette.canvasBg)
         .overlay(alignment: .bottom) {
             Rectangle().fill(palette.hairline).frame(height: 1)
         }
+    }
+
+    private var silenceTuningPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("口播切气口节奏")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(palette.inkPrimary)
+                Spacer()
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { store.silenceSettings.autoCutSilences },
+                        set: { store.setAllSilencesCut($0) }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(palette.accent)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(EditorStore.SilenceRhythmPreset.allCases) { preset in
+                    let isActive = store.silenceSettings.autoCutSilences && store.activeSilencePreset == preset
+                    Button {
+                        store.applySilencePreset(preset)
+                    } label: {
+                        VStack(spacing: 2) {
+                            Text(preset.shortLabel)
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(String(format: "%.2fs", preset.minDuration))
+                                .font(.system(size: 10).monospacedDigit())
+                                .opacity(0.75)
+                        }
+                        .foregroundStyle(isActive ? Color(hex: 0xFAF7F1) : palette.inkPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(isActive ? palette.accent : palette.surfaceElevated)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(preset.detailLabel)
+                }
+            }
+
+            Divider()
+
+            VStack(spacing: 9) {
+                popoverSliderRow(
+                    title: "静音阈值",
+                    valueText: "\(Int(store.silenceSettings.thresholdDB))dB",
+                    value: Binding(
+                        get: { store.silenceSettings.thresholdDB },
+                        set: { store.updateSilenceThreshold($0) }
+                    ),
+                    range: -48 ... -20
+                )
+
+                popoverSliderRow(
+                    title: "最短停顿",
+                    valueText: String(format: "%.2fs", store.silenceSettings.minDuration),
+                    value: Binding(
+                        get: { store.silenceSettings.minDuration },
+                        set: { store.updateSilenceMinDuration($0) }
+                    ),
+                    range: 0.20 ... 1.50
+                )
+
+                popoverSliderRow(
+                    title: "保留缓冲",
+                    valueText: "\(Int(store.silenceSettings.paddingMs))ms",
+                    value: Binding(
+                        get: { store.silenceSettings.paddingMs },
+                        set: { store.updateSilencePadding($0) }
+                    ),
+                    range: 0 ... 220
+                )
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+
+    private func popoverSliderRow(
+        title: String,
+        valueText: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(palette.inkSecondary)
+                .frame(width: 52, alignment: .leading)
+            Slider(value: value, in: range) { editing in
+                store.handleSliderEditingChanged(editing)
+            }
+            .tint(palette.accent)
+            .controlSize(.small)
+            Text(valueText)
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(palette.inkPrimary)
+                .frame(width: 42, alignment: .trailing)
+        }
+    }
+
+    private var subtitleLayoutPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("字幕排版与跟随")
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundStyle(palette.inkPrimary)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("标点清洗策略")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.inkSecondary)
+                Picker("", selection: $store.subtitleSettings.punctuationPolicy) {
+                    ForEach(PunctuationPolicy.allCases, id: \.self) { policy in
+                        Text(policy.displayName).tag(policy)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("单行上限字数")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.inkPrimary)
+                    if let meta = store.metadata {
+                        Text(meta.hasVideoTrack ? (meta.isVertical ? "当前画幅 9:16 竖屏" : "当前画幅 16:9 横屏") : "当前素材为纯音频")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                }
+                Spacer()
+                Text("\(store.subtitleSettings.maxCharsPerLine) 字")
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(palette.inkPrimary)
+                Stepper("", value: $store.subtitleSettings.maxCharsPerLine, in: 6...32)
+                    .labelsHidden()
+                    .controlSize(.small)
+            }
+
+            Divider()
+
+            Toggle(isOn: $store.autoScrollTranscript) {
+                Text("播放时自动滚屏跟随高亮")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.inkPrimary)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .tint(palette.accent)
+        }
+        .padding(14)
+        .frame(width: 270)
     }
 
     // MARK: - 3. 全局查找替换条
@@ -706,10 +736,15 @@ public struct TranscriptEditorPane: View {
                 Text(store.processingStatusText)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(palette.inkPrimary)
+                Spacer()
+                Button("取消") {
+                    store.cancelMediaImport()
+                }
+                .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: false))
             }
             ProgressView(value: store.processingProgress)
                 .tint(palette.accent)
-                .frame(maxWidth: 360)
+                .frame(maxWidth: 380)
 
             if !store.silences.isEmpty {
                 Text("已检出 \(store.silences.count) 处气口停顿")
@@ -734,7 +769,7 @@ public struct TranscriptEditorPane: View {
                 .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: true))
                 .padding(.top, 2)
             } else {
-                Text("请先在顶部下载或切换至已就绪的本地语音模型。")
+                Text("请打开「设置 (⌘,)」下载或切换至已就绪的本地语音模型。")
                     .font(.system(size: 13))
                     .foregroundStyle(palette.inkSecondary)
             }
@@ -744,90 +779,92 @@ public struct TranscriptEditorPane: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.hairline, lineWidth: 1))
     }
 
-    // MARK: - 底部悬浮去气口三滑块条
+    // MARK: - 按需浮出的划词上下文操作胶囊（平时完全隐藏，彻底释放手稿底栏）
 
-    private var floatingSilenceControlBar: some View {
-        HStack(spacing: 10) {
-            Toggle(
-                isOn: Binding(
-                    get: { store.silenceSettings.autoCutSilences },
-                    set: { store.setAllSilencesCut($0) }
-                )
-            ) {
-                Text("切气口")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
-                    .lineLimit(1)
+    private var floatingSelectionActionBar: some View {
+        let count = store.selectedWordIDs.count
+        let showDeletePrimary = store.selectedWordsHaveUndeleted
+        let barBg = palette.isDark ? Color(hex: 0x1A1310) : Color(hex: 0x2E231D)
+        let barText = Color(hex: 0xF3EFE6)
+        let barSubText = Color(hex: 0xF3EFE6, opacity: 0.62)
+        let pillBg = Color(hex: 0xF3EFE6, opacity: 0.12)
+
+        return HStack(spacing: 8) {
+            Text("已选 \(count) 词")
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(barSubText)
+                .lineLimit(1)
+                .fixedSize()
+
+            Rectangle()
+                .fill(Color(hex: 0xF3EFE6, opacity: 0.18))
+                .frame(width: 1, height: 14)
+
+            Button {
+                if showDeletePrimary {
+                    store.softDeleteSelectedWords()
+                } else {
+                    store.restoreSelectedWords()
+                }
+            } label: {
+                Text(showDeletePrimary ? "软删 (⌫)" : "恢复 (⌫)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color(hex: 0xFAF7F1))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(palette.accent, in: Capsule())
             }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .tint(palette.accent)
+            .buttonStyle(.plain)
             .fixedSize()
 
-            Divider().frame(height: 18)
-
-            compactSlider(
-                title: "阈值",
-                valueText: "\(Int(store.silenceSettings.thresholdDB))dB",
-                value: Binding(
-                    get: { store.silenceSettings.thresholdDB },
-                    set: { store.updateSilenceThreshold($0) }
-                ),
-                range: -48 ... -20
-            )
-
-            compactSlider(
-                title: "最短停顿",
-                valueText: String(format: "%.2fs", store.silenceSettings.minDuration),
-                value: Binding(
-                    get: { store.silenceSettings.minDuration },
-                    set: { store.updateSilenceMinDuration($0) }
-                ),
-                range: 0.20 ... 1.50
-            )
-
-            compactSlider(
-                title: "保留缓冲",
-                valueText: "\(Int(store.silenceSettings.paddingMs))ms",
-                value: Binding(
-                    get: { store.silenceSettings.paddingMs },
-                    set: { store.updateSilencePadding($0) }
-                ),
-                range: 0 ... 220
-            )
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(palette.surfaceCard, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.hairline, lineWidth: 1))
-        .shadow(color: Color.black.opacity(palette.isDark ? 0.26 : 0.06), radius: 10, y: 3)
-    }
-
-    private func compactSlider(
-        title: String,
-        valueText: String,
-        value: Binding<Double>,
-        range: ClosedRange<Double>
-    ) -> some View {
-        HStack(spacing: 4) {
-            Text(title)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(palette.inkSecondary)
-                .lineLimit(1)
-                .fixedSize()
-            Slider(value: value, in: range) { editing in
-                store.handleSliderEditingChanged(editing)
+            Button {
+                store.beginEditingSelectedWords()
+            } label: {
+                Text(count > 1 ? "合并改字 (↩)" : "改字 (↩)")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(barText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(pillBg, in: Capsule())
             }
-            .tint(palette.accent)
-            .frame(minWidth: 46, idealWidth: 70, maxWidth: 84)
-            .controlSize(.small)
-            Text(valueText)
-                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(palette.inkPrimary)
-                .lineLimit(1)
-                .fixedSize()
-                .frame(minWidth: 36, alignment: .trailing)
+            .buttonStyle(.plain)
+            .fixedSize()
+
+            Button {
+                store.toggleManualLineBreakOnSelection()
+            } label: {
+                Text("断句 ↵ (⌥↩)")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(barText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(pillBg, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+
+            Button {
+                _ = store.handleEscapeAction()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(barSubText)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("取消选择 (Esc)")
         }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 7)
+        .background(barBg, in: Capsule())
+        .overlay(
+            Capsule()
+                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(palette.isDark ? 0.36 : 0.22), radius: 14, y: 5)
+        .fixedSize()
     }
 }
 

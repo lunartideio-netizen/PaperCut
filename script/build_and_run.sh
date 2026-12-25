@@ -71,6 +71,12 @@ cat >"$INFO_PLIST" <<PLIST
   <string>PaperCut</string>
   <key>CFBundleDisplayName</key>
   <string>PaperCut · 纸剪</string>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>zh_CN</string>
+  </array>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIconName</key>

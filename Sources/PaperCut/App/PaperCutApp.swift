@@ -77,6 +77,12 @@ public final class PaperCutAppDelegate: NSObject, NSApplicationDelegate {
             mainWin.deminiaturize(nil)
         }
 
+        // 确保主窗口始终采用一体化透明标题栏（消除原生白色标题栏断层）
+        mainWin.titlebarAppearsTransparent = true
+        mainWin.titleVisibility = .hidden
+        mainWin.styleMask.insert(.fullSizeContentView)
+        mainWin.isMovableByWindowBackground = false
+
         let currentScreenIsVirtual = mainWin.screen?.localizedName.localizedCaseInsensitiveContains("Open Computer Use") ?? true
         let intersectsPhysical = physicalScreens.contains { screen in
             screen.visibleFrame.intersects(mainWin.frame.insetBy(dx: 60, dy: 60))
@@ -216,7 +222,7 @@ public struct PaperCutApp: App {
         }
         .handlesExternalEvents(matching: Set(arrayLiteral: "*"))
         .defaultSize(width: 1260, height: 800)
-        .windowToolbarStyle(.unifiedCompact)
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("导入口播视频 / 音频…") {
@@ -328,6 +334,10 @@ public struct PaperCutApp: App {
                 .keyboardShortcut("w", modifiers: [.command, .shift])
                 .disabled(store.metadata == nil)
             }
+        }
+
+        Settings {
+            PaperCutSettingsView(store: store)
         }
     }
 }

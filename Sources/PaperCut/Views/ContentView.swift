@@ -30,6 +30,7 @@ public struct ContentView: View {
             }
         }
         .background(palette.canvasBg)
+        .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(store.appearanceMode.preferredColorScheme)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedFiles(providers)
@@ -39,40 +40,41 @@ public struct ContentView: View {
         }
     }
 
-    // MARK: - 1. 顶部统一工具栏
+    // MARK: - 1. 一体化无缝顶栏（红绿灯融入亚麻背景；首页极简只留外观+设置，进入编辑页才显示剪辑与导出动作）
 
     private var unifiedEditorialHeader: some View {
-        HStack(spacing: 9) {
-            HStack(spacing: 8) {
-                Button {
-                    if store.metadata != nil {
+        HStack(spacing: 10) {
+            if let meta = store.metadata {
+                // 编辑页左侧：< 首页 / 文件名 + 压缩时长胶囊
+                HStack(spacing: 8) {
+                    Button {
                         store.closeCurrentProjectToHome()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 11.5, weight: .bold))
+                            Text("首页")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundStyle(palette.inkPrimary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "scissors")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(palette.accent)
-                        Text("PaperCut · 纸剪")
-                            .font(.system(size: 13.5, weight: .bold))
-                            .foregroundStyle(palette.inkPrimary)
-                            .lineLimit(1)
-                    }
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .help(store.metadata == nil ? "PaperCut · 纸剪" : "返回最近粗剪工程列表 (⌥⌘W)")
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("返回首页与最近粗剪工程列表 (⌥⌘W)")
 
-                if let meta = store.metadata {
                     Text("/")
                         .foregroundStyle(palette.inkMuted)
                         .fixedSize()
+
                     Text(meta.url.lastPathComponent)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.inkPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .frame(minWidth: 50, maxWidth: 200, alignment: .leading)
+                        .frame(minWidth: 50, maxWidth: 220, alignment: .leading)
 
                     HStack(spacing: 5) {
                         Text(TimecodeFormatter.mmss(meta.duration))
@@ -90,254 +92,223 @@ public struct ContentView: View {
                     .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                     .lineLimit(1)
                     .fixedSize()
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background(palette.surfaceElevated, in: Capsule())
                 }
-            }
-
-            Spacer(minLength: 6)
-
-            engineSelectorMenuPill
-                .fixedSize()
-
-            if store.canRetranscribeWithSelectedEngine && !store.words.isEmpty {
-                Button {
-                    store.retranscribeCurrentMedia()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10.5, weight: .bold))
-                        Text("重转写")
-                            .lineLimit(1)
-                    }
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(palette.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .help("用新切换的「\(store.selectedEngine.toolbarShortName)」重新转写当前素材（支持 ⌘Z 撤回）")
-            }
-
-            Button {
-                store.promptOpenMediaPanel()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "square.and.arrow.down")
-                    Text(store.metadata == nil ? "导入素材" : "换片")
+            } else {
+                // 首页左侧：纯品牌标识
+                HStack(spacing: 6) {
+                    Image(systemName: "scissors")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(palette.accent)
+                    Text("PaperCut · 纸剪")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(palette.inkPrimary)
                         .lineLimit(1)
                 }
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(palette.inkPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("导入本地视频或音频素材 (⌘O)")
-
-            if store.metadata != nil {
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        store.isWaveformDrawerExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "waveform.path.ecg")
-                        Text("波形轴")
-                            .lineLimit(1)
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(store.isWaveformDrawerExpanded ? palette.accent : palette.inkPrimary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        store.isWaveformDrawerExpanded ? palette.accentSoft : palette.surfaceElevated,
-                        in: RoundedRectangle(cornerRadius: 7)
-                    )
-                }
-                .buttonStyle(.plain)
                 .fixedSize()
-                .help("展开或收起底部波形时间轴 (W)")
             }
 
-            Menu {
-                ForEach(ThemeAppearanceMode.allCases) { mode in
-                    Button {
-                        store.appearanceMode = mode
-                    } label: {
-                        if store.appearanceMode == mode {
-                            Label(mode.label, systemImage: "checkmark")
-                        } else {
-                            Label(mode.label, systemImage: mode.iconName)
+            // 顶栏中部留白支持原生窗口拖拽
+            Color.clear
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .contentShape(Rectangle())
+                .gesture(WindowDragGesture())
+
+            if store.metadata == nil {
+                // 首页右侧：仅保留深浅外观与偏好设置（零灰按钮、零重复导入）
+                HStack(spacing: 8) {
+                    appearanceMenuButton
+
+                    SettingsLink {
+                        HStack(spacing: 5) {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("设置")
+                                .font(.system(size: 12, weight: .medium))
                         }
+                        .foregroundStyle(palette.inkPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
                     }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("打开偏好设置：语音模型、存储目录、剪映路径与口癖词库 (⌘,)")
                 }
-            } label: {
-                Image(systemName: store.appearanceMode.iconName)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.inkPrimary)
-                    .frame(width: 30, height: 28)
-                    .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("切换亚麻浅色 / 焦炭深色外观")
-
-            Button {
-                if store.isExporting {
-                    store.cancelExport()
-                } else {
-                    store.promptAndExportRoughCutFiles()
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: store.isExporting ? "xmark.circle.fill" : "folder.badge.plus")
-                        .font(.system(size: 11.5, weight: .medium))
-                    Text(store.isExporting ? "取消另存" : "另存视频+SRT…")
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(store.isExporting ? palette.accent : palette.inkPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    store.isExporting ? palette.accentSoft : palette.surfaceElevated,
-                    in: RoundedRectangle(cornerRadius: 7)
-                )
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .disabled(store.metadata == nil || store.isImportingToJianying)
-            .help("选择保存文件夹并硬件编码另存粗剪 MP4 + 对齐 SRT (⇧⌘E)")
-
-            Button {
-                store.importDirectlyToJianying()
-            } label: {
-                HStack(spacing: 5) {
-                    if store.isImportingToJianying {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.up.forward.app.fill")
-                            .font(.system(size: 11.5, weight: .semibold))
+            } else {
+                // 编辑页右侧：撤销/重做 | 查找、设置 | 另存、一键导入剪映
+                HStack(spacing: 8) {
+                    if case .downloading(let progress, _) = store.modelState {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text("\(Int((progress * 100).rounded()))%")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(palette.accent)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(palette.accentSoft, in: Capsule())
                     }
-                    Text(store.isImportingToJianying ? "正在导入…" : "一键导入剪映")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1)
+
+                    HStack(spacing: 2) {
+                        Button {
+                            store.undo()
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(store.canUndo ? palette.inkPrimary : palette.inkMuted)
+                        .disabled(!store.canUndo)
+                        .help("撤销 (⌘Z)")
+
+                        Button {
+                            store.redo()
+                        } label: {
+                            Image(systemName: "arrow.uturn.forward")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(store.canRedo ? palette.inkPrimary : palette.inkMuted)
+                        .disabled(!store.canRedo)
+                        .help("重做 (⇧⌘Z)")
+                    }
+                    .fixedSize()
+
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(width: 1, height: 15)
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            store.isFindReplaceVisible.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(store.isFindReplaceVisible ? palette.accent : palette.inkPrimary)
+                            .frame(width: 28, height: 28)
+                            .background(
+                                store.isFindReplaceVisible ? palette.accentSoft : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("全局查找替换或批量软删 (⌘F)")
+
+                    SettingsLink {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(palette.inkPrimary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("偏好设置：语音模型切换、目录与词库 (⌘,)")
+
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(width: 1, height: 15)
+
+                    Button {
+                        if store.isExporting {
+                            store.cancelExport()
+                        } else {
+                            store.promptAndExportRoughCutFiles()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: store.isExporting ? "xmark.circle.fill" : "folder.badge.plus")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Text(store.isExporting ? "取消另存" : "另存视频+SRT…")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(store.isExporting ? palette.accent : palette.inkPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            store.isExporting ? palette.accentSoft : palette.surfaceElevated,
+                            in: RoundedRectangle(cornerRadius: 7)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(store.isImportingToJianying)
+                    .help("选择保存文件夹并硬件编码另存粗剪 MP4 + 对齐 SRT (⇧⌘E)")
+
+                    Button {
+                        store.importDirectlyToJianying()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if store.isImportingToJianying {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.up.forward.app.fill")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            Text(store.isImportingToJianying ? "正在导入…" : "一键导入剪映")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color(hex: 0xFAF7F1))
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 6.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(store.isImportingToJianying ? palette.inkMuted : palette.accent)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(store.isImportingToJianying)
+                    .help("0 秒免重编码生成剪映无损草稿并直达多轨时间轴 (⌘E)")
                 }
-                .foregroundStyle(Color(hex: 0xFAF7F1))
-                .padding(.horizontal, 13)
-                .padding(.vertical, 6.5)
-                .background(
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill((store.metadata == nil || store.isImportingToJianying) ? palette.inkMuted : palette.accent)
-                )
             }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .disabled(store.metadata == nil || store.isImportingToJianying)
-            .help("0 秒免重编码生成剪映无损草稿并直达多轨时间轴 (⌘E)")
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
+        .padding(.leading, 80)
+        .padding(.trailing, 18)
+        .frame(height: 50)
         .background(palette.canvasBg)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(palette.hairline).frame(height: 1)
+            if store.metadata != nil {
+                Rectangle().fill(palette.hairline).frame(height: 1)
+            }
         }
     }
 
-    // MARK: - 顶栏三档语音模型选择器胶囊
-
-    @ViewBuilder
-    private var engineSelectorMenuPill: some View {
-        switch store.modelState {
-        case .downloading(let progress, _):
-            HStack(spacing: 5) {
-                ProgressView().controlSize(.mini)
-                Text("\(store.selectedEngine.toolbarShortName) \(Int((progress * 100).rounded()))%")
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(palette.accent)
+    private var appearanceMenuButton: some View {
+        Menu {
+            ForEach(ThemeAppearanceMode.allCases) { mode in
+                Button {
+                    store.appearanceMode = mode
+                } label: {
+                    if store.appearanceMode == mode {
+                        Label(mode.label, systemImage: "checkmark")
+                    } else {
+                        Label(mode.label, systemImage: mode.iconName)
+                    }
+                }
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(palette.accentSoft, in: Capsule())
-
-        default:
-            Menu {
-                Section("选择本地离线转写模型") {
-                    ForEach(SpeechEngineKind.allCases) { kind in
-                        let installed = !kind.requiresExternalStorage || ExternalModelManager.isEngineReady(kind)
-                        let statusSuffix = kind.requiresExternalStorage ? (installed ? " · 已就绪" : " · 需授权下载") : " · 系统内置"
-                        Button {
-                            store.selectSpeechEngine(kind)
-                        } label: {
-                            if store.selectedEngine == kind {
-                                Label("\(kind.menuDisplayName)\(statusSuffix)", systemImage: "checkmark")
-                            } else {
-                                Text("\(kind.menuDisplayName)\(statusSuffix)")
-                            }
-                        }
-                    }
-                }
-
-                if store.metadata != nil && !store.isProcessingMedia {
-                    Divider()
-                    Button("用「\(store.selectedEngine.toolbarShortName)」重新转写当前素材 (⇧⌘R)") {
-                        store.retranscribeCurrentMedia()
-                    }
-                }
-
-                Divider()
-
-                if case .needsDownload = store.modelState {
-                    Button("立即选择目录并下载「\(store.selectedEngine.toolbarShortName)」…") {
-                        store.startModelDownload()
-                    }
-                }
-
-                Button("外置模型目录：\(store.resolvedExternalModelsDirectory?.path ?? "未授权（点击指定）")") {
-                    _ = store.promptChooseExternalModelsDirectory()
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    switch store.modelState {
-                    case .ready:
-                        Circle()
-                            .fill(Color(hex: 0x3D7A47))
-                            .frame(width: 6.5, height: 6.5)
-                    case .checking:
-                        ProgressView().controlSize(.mini)
-                    case .needsDownload, .unavailable:
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(palette.accent)
-                    case .downloading:
-                        EmptyView()
-                    }
-
-                    Text(store.selectedEngine.toolbarShortName)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(store.modelState.isReady ? palette.inkPrimary : palette.accent)
-                        .lineLimit(1)
-
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(palette.inkMuted)
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(
-                    store.modelState.isReady ? palette.surfaceElevated : palette.accentSoft,
-                    in: Capsule()
-                )
-            }
-            .menuStyle(.borderlessButton)
-            .help("当前语音引擎：\(store.selectedEngine.menuDisplayName)（点击可切换 SenseVoice / Whisper Turbo / macOS 原生）")
+        } label: {
+            Image(systemName: store.appearanceMode.iconName)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(palette.inkSecondary)
+                .frame(width: 30, height: 28)
+                .contentShape(Rectangle())
         }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("切换亚麻浅色 / 焦炭深色外观")
     }
 
     // MARK: - 2. 模型缺失引导 + 下载进度条 + 人话错误提示栏
@@ -492,12 +463,22 @@ public struct ContentView: View {
                         .foregroundStyle(palette.inkPrimary)
 
                     if store.isProcessingMedia {
-                        VStack(spacing: 10) {
-                            ProgressView()
-                                .controlSize(.regular)
-                            Text(store.processingStatusText)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(palette.inkPrimary)
+                        VStack(spacing: 12) {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(store.processingStatusText)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(palette.inkPrimary)
+                            }
+                            ProgressView(value: store.processingProgress)
+                                .tint(palette.accent)
+                                .frame(width: 280)
+
+                            Button("取消导入") {
+                                store.cancelMediaImport()
+                            }
+                            .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: false))
                         }
                         .padding(.top, 4)
                     } else {

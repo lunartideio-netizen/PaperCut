@@ -675,6 +675,17 @@ public final class EditorStore {
         return nil
     }
 
+    public func cancelMediaImport() {
+        activeImportTask?.cancel()
+        activeImportTask = nil
+        isProcessingMedia = false
+        processingProgress = 0
+        processingStatusText = ""
+        if metadata != nil && words.isEmpty && silences.isEmpty {
+            closeCurrentProjectToHome()
+        }
+    }
+
     public func closeCurrentProjectToHome() {
         guard !isExporting, !isImportingToJianying else { return }
         autoSaveDebounceTask?.cancel()
@@ -1068,6 +1079,82 @@ public final class EditorStore {
             silences[idx] = gap
             rebuildTimelineAndSubtitleCaches()
         }
+    }
+
+    /// 口播切气口三档节奏预设（紧凑 / 标准 / 宽松），取代常驻底部三滑块降低认知负担
+    public enum SilenceRhythmPreset: String, CaseIterable, Identifiable, Sendable {
+        case compact
+        case standard
+        case relaxed
+
+        public var id: String { rawValue }
+
+        public var shortLabel: String {
+            switch self {
+            case .compact: return "紧凑"
+            case .standard: return "标准"
+            case .relaxed: return "宽松"
+            }
+        }
+
+        public var detailLabel: String {
+            switch self {
+            case .compact: return "强节奏 · 停顿 ≥0.30s 即切"
+            case .standard: return "推荐平衡 · 停顿 ≥0.45s 切"
+            case .relaxed: return "自然呼吸 · 停顿 ≥0.65s 切"
+            }
+        }
+
+        public var thresholdDB: Double {
+            switch self {
+            case .compact: return -32
+            case .standard: return -35
+            case .relaxed: return -38
+            }
+        }
+
+        public var minDuration: Double {
+            switch self {
+            case .compact: return 0.30
+            case .standard: return 0.45
+            case .relaxed: return 0.65
+            }
+        }
+
+        public var paddingMs: Double {
+            switch self {
+            case .compact: return 55
+            case .standard: return 80
+            case .relaxed: return 110
+            }
+        }
+    }
+
+    public var activeSilencePreset: SilenceRhythmPreset? {
+        SilenceRhythmPreset.allCases.first { preset in
+            abs(silenceSettings.thresholdDB - preset.thresholdDB) < 0.8
+                && abs(silenceSettings.minDuration - preset.minDuration) < 0.03
+                && abs(silenceSettings.paddingMs - preset.paddingMs) < 6
+        }
+    }
+
+    public var currentSilencePresetLabel: String {
+        activeSilencePreset?.shortLabel ?? "自定义"
+    }
+
+    public func applySilencePreset(_ preset: SilenceRhythmPreset) {
+        pushUndoSnapshot()
+        silenceSettings.autoCutSilences = true
+        silenceSettings.thresholdDB = preset.thresholdDB
+        silenceSettings.minDuration = preset.minDuration
+        silenceSettings.paddingMs = preset.paddingMs
+        recalculateSilences(recordUndo: false)
+    }
+
+    /// 当前选中词中是否至少包含一个未删除词（决定划词浮条主按钮显示「软删」还是「恢复」）
+    public var selectedWordsHaveUndeleted: Bool {
+        guard !selectedWordIDs.isEmpty else { return false }
+        return words.contains { selectedWordIDs.contains($0.id) && !$0.isDeleted }
     }
 
     public func recalculateSilences(recordUndo: Bool) {

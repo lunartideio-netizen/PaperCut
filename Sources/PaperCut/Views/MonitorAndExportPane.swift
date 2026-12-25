@@ -144,10 +144,6 @@ public struct MonitorAndExportPane: View {
                 .tint(palette.accent)
 
                 Spacer()
-
-                Text("预计成片 \(TimecodeFormatter.mmss(store.roughCutDuration))")
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(palette.accent)
             }
         }
     }
