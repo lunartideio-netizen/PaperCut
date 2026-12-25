@@ -548,112 +548,145 @@ public struct ContentView: View {
         }
     }
 
-    // MARK: - 3. 首页（无缝同底色双态插画导入区 + 最近粗剪工程列表）
+    // MARK: - 3. 首页（无缝同底色双态插画导入区 + 主次分明的最近粗剪区）
 
     private var emptyDropZoneCanvas: some View {
         let showActiveArtwork = isDropHovered || isDropTargeted || store.isProcessingMedia
+        let hasRecentProjects = !store.recentProjects.isEmpty
 
-        return ScrollView {
-            VStack(spacing: 34) {
-                VStack(spacing: 14) {
-                    Button {
-                        if !store.isProcessingMedia {
-                            store.promptOpenMediaPanel()
+        return GeometryReader { geo in
+            ScrollView {
+                VStack(spacing: 0) {
+                    if !hasRecentProjects {
+                        Spacer(minLength: 28)
+                    }
+
+                    // 1. 视觉主角：无缝双态导入区（空列表时大比例居中，有列表时自动收紧凑让位）
+                    VStack(spacing: 14) {
+                        Button {
+                            if !store.isProcessingMedia {
+                                store.promptOpenMediaPanel()
+                            }
+                        } label: {
+                            ZStack {
+                                if let idleImg = HomeArtworkCache.dropIdle(isDark: palette.isDark) {
+                                    Image(nsImage: idleImg)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .antialiased(true)
+                                        .scaledToFit()
+                                        .frame(
+                                            maxWidth: hasRecentProjects ? 186 : 268,
+                                            maxHeight: hasRecentProjects ? 146 : 210
+                                        )
+                                        .opacity(showActiveArtwork ? 0 : 1)
+                                        .scaleEffect(showActiveArtwork ? 0.96 : 1.0)
+                                } else {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 32, weight: .light))
+                                        .foregroundStyle(palette.inkSecondary)
+                                        .opacity(showActiveArtwork ? 0 : 1)
+                                }
+
+                                if let activeImg = HomeArtworkCache.dropActive(isDark: palette.isDark) {
+                                    Image(nsImage: activeImg)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .antialiased(true)
+                                        .scaledToFit()
+                                        .frame(
+                                            maxWidth: hasRecentProjects ? 168 : 238,
+                                            maxHeight: hasRecentProjects ? 146 : 210
+                                        )
+                                        .opacity(showActiveArtwork ? 1 : 0)
+                                        .scaleEffect(showActiveArtwork ? 1.03 : 0.96)
+                                } else {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 34, weight: .regular))
+                                        .foregroundStyle(palette.accent)
+                                        .opacity(showActiveArtwork ? 1 : 0)
+                                }
+                            }
+                            .frame(
+                                maxWidth: hasRecentProjects ? 420 : 480,
+                                minHeight: hasRecentProjects ? 156 : 226
+                            )
+                            .contentShape(Rectangle())
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16)
+                                    .stroke(
+                                        isDropTargeted ? palette.accentBorder : Color.clear,
+                                        lineWidth: 1.5
+                                    )
+                            )
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: showActiveArtwork)
                         }
-                    } label: {
-                        ZStack {
-                            if let idleImg = HomeArtworkCache.dropIdle(isDark: palette.isDark) {
-                                Image(nsImage: idleImg)
-                                    .resizable()
-                                    .interpolation(.high)
-                                    .antialiased(true)
-                                    .scaledToFit()
-                                    .frame(maxWidth: 224, maxHeight: 176)
-                                    .opacity(showActiveArtwork ? 0 : 1)
-                                    .scaleEffect(showActiveArtwork ? 0.96 : 1.0)
+                        .buttonStyle(.plain)
+                        .disabled(store.isProcessingMedia)
+                        .onHover { hovering in
+                            isDropHovered = hovering
+                            if hovering {
+                                NSCursor.pointingHand.push()
                             } else {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 32, weight: .light))
-                                    .foregroundStyle(palette.inkSecondary)
-                                    .opacity(showActiveArtwork ? 0 : 1)
-                            }
-
-                            if let activeImg = HomeArtworkCache.dropActive(isDark: palette.isDark) {
-                                Image(nsImage: activeImg)
-                                    .resizable()
-                                    .interpolation(.high)
-                                    .antialiased(true)
-                                    .scaledToFit()
-                                    .frame(maxWidth: 204, maxHeight: 176)
-                                    .opacity(showActiveArtwork ? 1 : 0)
-                                    .scaleEffect(showActiveArtwork ? 1.03 : 0.96)
-                            } else {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 34, weight: .regular))
-                                    .foregroundStyle(palette.accent)
-                                    .opacity(showActiveArtwork ? 1 : 0)
+                                NSCursor.pop()
                             }
                         }
-                        .frame(maxWidth: 520, minHeight: 196)
-                        .contentShape(Rectangle())
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16)
-                                .stroke(
-                                    isDropTargeted ? palette.accentBorder : Color.clear,
-                                    lineWidth: 1.5
-                                )
-                        )
-                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: showActiveArtwork)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.isProcessingMedia)
-                    .onHover { hovering in
-                        isDropHovered = hovering
-                        if hovering {
-                            NSCursor.pointingHand.push()
-                        } else {
-                            NSCursor.pop()
+                        .onDisappear {
+                            if isDropHovered {
+                                isDropHovered = false
+                                NSCursor.pop()
+                            }
+                        }
+                        .accessibilityLabel("导入视频或音频素材")
+
+                        if store.isProcessingMedia {
+                            VStack(spacing: 10) {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text(store.processingStatusText)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(palette.inkPrimary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                ProgressView(value: store.processingProgress)
+                                    .tint(palette.accent)
+                                    .frame(width: 240)
+
+                                Button("取消") {
+                                    store.cancelMediaImport()
+                                }
+                                .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: false))
+                            }
                         }
                     }
-                    .onDisappear {
-                        if isDropHovered {
-                            isDropHovered = false
-                            NSCursor.pop()
-                        }
+                    .frame(maxWidth: 680)
+                    .padding(.top, hasRecentProjects ? 20 : 0)
+
+                    if !hasRecentProjects {
+                        Spacer(minLength: 20)
+
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(width: 220, height: 1)
+                            .padding(.bottom, 22)
+                    } else {
+                        Spacer().frame(height: 22)
                     }
-                    .accessibilityLabel("导入视频或音频素材")
 
-                    if store.isProcessingMedia {
-                        VStack(spacing: 10) {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text(store.processingStatusText)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(palette.inkPrimary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            ProgressView(value: store.processingProgress)
-                                .tint(palette.accent)
-                                .frame(width: 240)
+                    // 2. 次级区域：最近粗剪工程（空态缩小至主角约 50% 尺寸，主次分明）
+                    recentProjectsSection
+                        .frame(maxWidth: 680)
 
-                            Button("取消") {
-                                store.cancelMediaImport()
-                            }
-                            .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: false))
-                        }
+                    if !hasRecentProjects {
+                        Spacer(minLength: 32)
                     }
                 }
-                .frame(maxWidth: 680)
-
-                recentProjectsSection
-                    .frame(maxWidth: 680)
+                .padding(.horizontal, 36)
+                .padding(.bottom, hasRecentProjects ? 36 : 12)
+                .frame(maxWidth: .infinity, minHeight: geo.size.height)
             }
-            .padding(.horizontal, 36)
-            .padding(.top, 36)
-            .padding(.bottom, 40)
-            .frame(maxWidth: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -699,29 +732,30 @@ public struct ContentView: View {
         }
     }
 
-    /// 无工程记录时的空状态（静态缓存图片，零重复磁盘解码）
+    /// 无工程记录时的空状态（缩小为次级脚注比例，绝不与上方导入主角抢重心）
     private var emptyRecentProjectsState: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 9) {
             if let customImage = HomeArtworkCache.emptyRecent(isDark: palette.isDark) {
                 Image(nsImage: customImage)
                     .resizable()
                     .interpolation(.high)
                     .antialiased(true)
                     .scaledToFit()
-                    .frame(maxWidth: 236, maxHeight: 172)
+                    .frame(maxWidth: 142, maxHeight: 102)
+                    .opacity(0.82)
                     .accessibilityHidden(true)
             } else {
                 fallbackPaperCutEmptyArtwork
+                    .scaleEffect(0.82)
+                    .opacity(0.82)
                     .accessibilityHidden(true)
             }
 
             Text("暂无最近粗剪记录")
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(palette.inkMuted)
         }
         .frame(maxWidth: .infinity)
-        .padding(.top, 18)
-        .padding(.bottom, 10)
     }
 
     private var fallbackPaperCutEmptyArtwork: some View {
