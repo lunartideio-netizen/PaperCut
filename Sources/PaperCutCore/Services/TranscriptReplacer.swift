@@ -38,8 +38,9 @@ public enum TranscriptReplacer {
                 ).trimmingCharacters(in: .whitespaces)
 
                 if replaced.isEmpty {
-                    // 替换为空串 = 批量软删该口癖词，保留原字样展示红删除线，使成片真正切掉该音频区间并支持撤销恢复
+                    // 替换为空串 = 批量软删该口癖词，并明确标注 .manual 防止后续开关自动清洗时被误恢复
                     updatedWords[idx].isDeleted = true
+                    updatedWords[idx].deletionReason = .manual
                     touchedInPass1.insert(idx)
                     hits += 1
                 } else if replaced != original {
@@ -65,6 +66,13 @@ public enum TranscriptReplacer {
 
             for endPos in pos..<min(activeIndices.count, pos + 8) {
                 if touchedInPass1.contains(activeIndices[endPos]) { break }
+                // 严禁跨越中间已删词或长停顿合并，防止把被删废话重新「吸」回存活时间区间
+                if endPos > pos {
+                    let prevReal = activeIndices[endPos - 1]
+                    let currReal = activeIndices[endPos]
+                    if currReal != prevReal + 1 { break }
+                    if updatedWords[currReal].start - updatedWords[prevReal].end > 0.45 { break }
+                }
                 windowTokens.append(updatedWords[activeIndices[endPos]].text)
                 guard endPos > pos else { continue }
 
@@ -104,12 +112,14 @@ public enum TranscriptReplacer {
                 if replaced.isEmpty {
                     for k in pos...endPos {
                         updatedWords[activeIndices[k]].isDeleted = true
+                        updatedWords[activeIndices[k]].deletionReason = .manual
                     }
                 } else {
                     let firstRealIdx = activeIndices[pos]
                     let lastRealIdx = activeIndices[endPos]
                     updatedWords[firstRealIdx].text = replaced
                     updatedWords[firstRealIdx].end = updatedWords[lastRealIdx].end
+                    updatedWords[firstRealIdx].manualLineBreakAfter = updatedWords[lastRealIdx].manualLineBreakAfter
                     for k in (pos + 1)...endPos {
                         updatedWords[activeIndices[k]].text = dropMarker
                         updatedWords[activeIndices[k]].isDeleted = true

@@ -27,6 +27,9 @@ public enum SubtitleFormatter {
         var bucket: [TranscriptWord] = []
         var bucketVisualWeight: Double = 0
 
+        let mapper = TimelineSplicer.ExportTimeMapper(keepRanges: keepRanges)
+        let totalExportDuration = mapper.totalDuration
+
         func flushBucket() {
             guard !bucket.isEmpty else { return }
             rawGroups.append(bucket)
@@ -38,10 +41,9 @@ public enum SubtitleFormatter {
             let wordWeight = visualCharWeight(of: word.text)
 
             if let prev = bucket.last {
-                // 关键修复：按粗剪重映射后的「新成片时间差」判断停顿断句！
-                // 若中间删掉了口误词且在成片里已无缝衔接，绝不把连贯的一句话劈成两条碎字幕
-                let prevMappedEnd = TimelineSplicer.remapToExportTime(prev.end, keepRanges: keepRanges)
-                let currMappedStart = TimelineSplicer.remapToExportTime(word.start, keepRanges: keepRanges)
+                // O(log K) 二分重映射，按粗剪后的新成片时间差判断停顿断句
+                let prevMappedEnd = mapper.map(prev.end)
+                let currMappedStart = mapper.map(word.start)
                 let effectivePauseGap = max(0, currMappedStart - prevMappedEnd)
 
                 let prevEndsHard = prev.text.last.map { hardBreakChars.contains($0) } ?? false
@@ -52,8 +54,8 @@ public enum SubtitleFormatter {
                 let isLastWordOrBeforePause: Bool = {
                     if wordEndsHard || idx == activeWords.count - 1 { return true }
                     let nextWord = activeWords[idx + 1]
-                    let currEnd = TimelineSplicer.remapToExportTime(word.end, keepRanges: keepRanges)
-                    let nextStart = TimelineSplicer.remapToExportTime(nextWord.start, keepRanges: keepRanges)
+                    let currEnd = mapper.map(word.end)
+                    let nextStart = mapper.map(nextWord.start)
                     return (nextStart - currEnd) >= 0.42
                 }()
                 let effectiveMax = (isLastWordOrBeforePause && wordWeight <= 1.5)
@@ -100,10 +102,16 @@ public enum SubtitleFormatter {
             let cleanedText = applyPunctuationPolicy(rawText, policy: settings.punctuationPolicy)
             guard !cleanedText.isEmpty else { continue }
 
-            let mappedStart = TimelineSplicer.remapToExportTime(first.start, keepRanges: keepRanges)
-            var mappedEnd = TimelineSplicer.remapToExportTime(last.end, keepRanges: keepRanges)
+            let mappedStart = mapper.map(first.start)
+            var mappedEnd = mapper.map(last.end)
             if mappedEnd - mappedStart < 0.12 {
                 mappedEnd = mappedStart + 0.12
+            }
+            if totalExportDuration > 0 {
+                mappedEnd = min(mappedEnd, totalExportDuration)
+                if mappedEnd <= mappedStart {
+                    mappedEnd = min(totalExportDuration, mappedStart + 0.04)
+                }
             }
 
             cues.append(
@@ -118,15 +126,17 @@ public enum SubtitleFormatter {
             )
         }
 
-        // 确保前后两条字幕在重映射后绝不发生时间倒挂或重叠
+        // 严格消除重映射后的任何字幕倒挂或极近重叠（保证 cues[i].end <= cues[i+1].start）
         if cues.count > 1 {
             for idx in 0..<(cues.count - 1) {
-                if cues[idx].end > cues[idx + 1].start {
-                    let clampedEnd = max(cues[idx].start + 0.05, cues[idx + 1].start - 0.01)
+                let nextStart = cues[idx + 1].start
+                if cues[idx].end > nextStart {
+                    let idealEnd = max(cues[idx].start + 0.02, nextStart - 0.01)
+                    let clampedEnd = min(idealEnd, nextStart)
                     cues[idx] = SubtitleCue(
                         id: cues[idx].id,
                         start: cues[idx].start,
-                        end: clampedEnd,
+                        end: max(cues[idx].start, clampedEnd),
                         sourceStart: cues[idx].sourceStart,
                         sourceEnd: cues[idx].sourceEnd,
                         text: cues[idx].text
@@ -274,7 +284,17 @@ public enum SubtitleFormatter {
             let subText = String(chars[offset..<endIdx])
             let s = word.start + span * (Double(offset) / total)
             let e = word.start + span * (Double(endIdx) / total)
-            pieces.append(TranscriptWord(text: subText, start: s, end: e, isDeleted: word.isDeleted))
+            let isLastPiece = (endIdx == chars.count)
+            pieces.append(
+                TranscriptWord(
+                    text: subText,
+                    start: s,
+                    end: e,
+                    isDeleted: word.isDeleted,
+                    deletionReason: word.deletionReason,
+                    manualLineBreakAfter: isLastPiece ? word.manualLineBreakAfter : false
+                )
+            )
             offset = endIdx
         }
         return pieces

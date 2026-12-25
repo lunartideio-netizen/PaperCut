@@ -7,6 +7,7 @@ public final class PaperCutAppDelegate: NSObject, NSApplicationDelegate {
     private var keyMonitor: Any?
     private var pendingOpenURL: URL?
     public weak var activeStore: EditorStore?
+    public weak var mainWindow: NSWindow?
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
         scrubVirtualDisplaySavedWindowFrames()
@@ -39,6 +40,21 @@ public final class PaperCutAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    public func registerMainWindow(_ window: NSWindow) {
+        if mainWindow !== window {
+            mainWindow = window
+            configureMainWindowChrome(window)
+            ensureMainWindowVisibleOnPhysicalScreen(orderFront: false)
+        }
+    }
+
+    private func configureMainWindowChrome(_ win: NSWindow) {
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        win.styleMask.insert(.fullSizeContentView)
+        win.isMovableByWindowBackground = false
+    }
+
     /// 清理曾被虚拟屏幕（如 Open Computer Use）污染的窗口持久化坐标，防止窗口启动在不可见虚拟屏上
     private func scrubVirtualDisplaySavedWindowFrames() {
         let physicalScreens = NSScreen.screens.filter {
@@ -61,27 +77,30 @@ public final class PaperCutAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 确保主窗口始终落在真实物理显示器可见区域内，点击程序坞图标时可靠前置显示
+    private func resolvePrimaryMainWindow() -> NSWindow? {
+        if let tracked = mainWindow {
+            return tracked
+        }
+        return NSApp.windows.first { win in
+            !(win is NSPanel)
+                && win.canBecomeMain
+                && !(win.identifier?.rawValue.localizedCaseInsensitiveContains("settings") ?? false)
+        }
+    }
+
+    /// 确保主窗口始终落在真实物理显示器可见区域内，绝不误修改 Settings 窗口样式
     public func ensureMainWindowVisibleOnPhysicalScreen(orderFront: Bool) {
         let physicalScreens = NSScreen.screens.filter {
             !$0.localizedName.localizedCaseInsensitiveContains("Open Computer Use")
         }
         guard let primaryScreen = physicalScreens.first ?? NSScreen.main else { return }
-
-        let candidates = NSApp.windows.filter { win in
-            !(win is NSPanel) && (win.canBecomeMain || win.title.contains("PaperCut"))
-        }
-        guard let mainWin = candidates.first else { return }
+        guard let mainWin = resolvePrimaryMainWindow() else { return }
 
         if mainWin.isMiniaturized && orderFront {
             mainWin.deminiaturize(nil)
         }
 
-        // 确保主窗口始终采用一体化透明标题栏（消除原生白色标题栏断层）
-        mainWin.titlebarAppearsTransparent = true
-        mainWin.titleVisibility = .hidden
-        mainWin.styleMask.insert(.fullSizeContentView)
-        mainWin.isMovableByWindowBackground = false
+        configureMainWindowChrome(mainWin)
 
         let currentScreenIsVirtual = mainWin.screen?.localizedName.localizedCaseInsensitiveContains("Open Computer Use") ?? true
         let intersectsPhysical = physicalScreens.contains { screen in
@@ -117,7 +136,7 @@ public final class PaperCutAppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
-    /// 唯一注册桌面级键盘监听器（在输入框/弹窗焦点下严格放行）
+    /// 唯一注册桌面级键盘监听器（严格隔离窗口：仅响应主编辑窗口，完全放行设置窗、气泡窗、表单与文本输入框）
     public func attachKeyMonitorIfNeeded(to store: EditorStore) {
         activeStore = store
         DispatchQueue.main.async { [weak self] in
@@ -130,9 +149,22 @@ public final class PaperCutAppDelegate: NSObject, NSApplicationDelegate {
         guard keyMonitor == nil else { return }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let store = self?.activeStore else { return event }
+            guard let self, let store = self.activeStore else { return event }
 
-            let isTypingInTextView = (NSApp.keyWindow?.firstResponder is NSTextView)
+            // 严格窗口隔离：非主窗口（如 Settings 偏好设置窗口、Popover 气泡、Sheet 表单）一律原样放行
+            guard let eventWindow = event.window,
+                  let mainWin = self.resolvePrimaryMainWindow(),
+                  eventWindow === mainWin,
+                  mainWin.attachedSheet == nil,
+                  NSApp.modalWindow == nil else {
+                return event
+            }
+            if let keyWin = NSApp.keyWindow,
+               keyWin !== mainWin || keyWin.className.localizedCaseInsensitiveContains("Popover") {
+                return event
+            }
+
+            let isTypingInTextView = (mainWin.firstResponder is NSTextView)
             if event.keyCode == 53 && !isTypingInTextView {
                 if store.handleEscapeAction() {
                     return nil
@@ -140,7 +172,7 @@ public final class PaperCutAppDelegate: NSObject, NSApplicationDelegate {
                 return event
             }
 
-            if isTypingInTextView || store.editingWordID != nil || NSApp.modalWindow != nil {
+            if isTypingInTextView || store.editingWordID != nil {
                 return event
             }
 
@@ -214,6 +246,11 @@ public struct PaperCutApp: App {
     public var body: some Scene {
         WindowGroup("PaperCut · 纸剪", id: "main") {
             ContentView(store: store)
+                .background(
+                    MainWindowAccessor { win in
+                        appDelegate.registerMainWindow(win)
+                    }
+                )
                 .frame(minWidth: 980, minHeight: 640)
                 .handlesExternalEvents(preferring: Set(arrayLiteral: "*"), allowing: Set(arrayLiteral: "*"))
                 .onAppear {
@@ -242,7 +279,7 @@ public struct PaperCutApp: App {
                         }
                     }
                 }
-                .disabled(store.isExporting)
+                .disabled(store.isExporting || store.isProcessingMedia)
 
                 if store.metadata != nil {
                     Button("返回工程列表首页") {
@@ -281,16 +318,22 @@ public struct PaperCutApp: App {
 
             CommandGroup(replacing: .undoRedo) {
                 Button("撤销") {
-                    store.undo()
+                    if NSApp.keyWindow?.firstResponder is NSTextView {
+                        NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+                    } else if store.canUndo {
+                        store.undo()
+                    }
                 }
                 .keyboardShortcut("z", modifiers: [.command])
-                .disabled(!store.canUndo)
 
                 Button("重做") {
-                    store.redo()
+                    if NSApp.keyWindow?.firstResponder is NSTextView {
+                        NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
+                    } else if store.canRedo {
+                        store.redo()
+                    }
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(!store.canRedo)
             }
 
             CommandMenu("粗剪操作") {
@@ -323,6 +366,7 @@ public struct PaperCutApp: App {
                     store.isFindReplaceVisible = true
                 }
                 .keyboardShortcut("f", modifiers: [.command])
+                .disabled(store.metadata == nil)
 
                 Divider()
 
@@ -331,13 +375,15 @@ public struct PaperCutApp: App {
                         store.isWaveformDrawerExpanded.toggle()
                     }
                 }
-                .keyboardShortcut("w", modifiers: [.command, .shift])
                 .disabled(store.metadata == nil)
             }
         }
 
         Settings {
-            PaperCutSettingsView(store: store)
+            PaperCutSettingsView(store: store) {
+                appDelegate.ensureMainWindowVisibleOnPhysicalScreen(orderFront: true)
+            }
         }
+        .restorationBehavior(.disabled)
     }
 }

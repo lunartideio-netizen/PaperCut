@@ -10,6 +10,7 @@ public enum RecoveryActionKind: Sendable, Equatable {
     case chooseJianyingDraftRoot
     case openLanguageSettings
     case chooseAnotherFile
+    case relinkSavedProject(id: String)
     case none
 
     public var buttonTitle: String? {
@@ -21,6 +22,7 @@ public enum RecoveryActionKind: Sendable, Equatable {
         case .chooseJianyingDraftRoot: return "手动指定剪映草稿目录"
         case .openLanguageSettings: return "打开系统语言设置"
         case .chooseAnotherFile: return "重新选择素材"
+        case .relinkSavedProject: return "重新定位原素材"
         case .none: return nil
         }
     }
@@ -108,17 +110,17 @@ public enum ErrorHumanizer {
             || (nsError.domain == NSPOSIXErrorDomain && (nsError.code == Int(EACCES) || nsError.code == Int(EROFS))) {
             return PaperCutUserError(
                 title: "导出目录没有写入权限",
-                message: "目标文件夹处于只读状态或无写入权限，请点击右下角更换一个可写的导出目录后重试。",
+                message: "目标文件夹处于只读状态或无写入权限，请重新点击「另存视频+SRT…」选择可写的导出文件夹后重试。",
                 actionKind: .retryExport,
                 technicalDetail: rawDetail
             )
         }
 
-        // 2. 网络断连 / 超时（常见于首次下载苹果离线语音包）
+        // 2. 网络断连 / 超时（下载离线语音模型通用文案）
         if nsError.domain == NSURLErrorDomain {
             return PaperCutUserError(
-                title: "离线语言包下载失败",
-                message: "连接苹果语音资源服务器超时或网络已断开。请检查网络连接（若开启了全局代理可尝试直连）后点击重试。",
+                title: "离线语音模型下载失败",
+                message: "连接模型下载服务器超时或网络已断开，请检查网络连接或代理设置后点击重试。",
                 actionKind: .downloadModel,
                 technicalDetail: rawDetail
             )
@@ -181,8 +183,8 @@ public enum ErrorHumanizer {
         switch context {
         case .modelCheck, .modelDownload:
             return PaperCutUserError(
-                title: "离线语音包准备失败",
-                message: "无法获取或安装 macOS 中文离线语音资产，请检查网络连接或稍后重试。",
+                title: "离线语音模型准备失败",
+                message: "无法获取或安装当前选中的本地离线语音模型，请检查网络与外置目录权限后重试。",
                 actionKind: .downloadModel,
                 technicalDetail: rawDetail
             )
@@ -196,7 +198,7 @@ public enum ErrorHumanizer {
         case .transcription:
             return PaperCutUserError(
                 title: "本地语音转写中断",
-                message: "转写过程中遇到异常。若本机尚未下载完成中文语音包，请先完成下载后再重新转写。",
+                message: "转写过程中遇到异常，请确认当前语音模型及外置硬盘已就绪后重试，或在设置 (⌘,) 切换其他引擎。",
                 actionKind: .retryTranscription,
                 technicalDetail: rawDetail
             )

@@ -169,7 +169,18 @@ public enum FillerAndRetakeDetector {
             let last = words[bucket.last!]
             let rawText = bucket.map { words[$0].text }.joined()
             let strippedAll = stripPunctuationAndSpaces(rawText).lowercased()
-            let hasAbort = explicitAbortPhrases.contains { strippedAll.contains($0) }
+            // 强重录口令可直接命中；高歧义词（不对/重来）仅在独立短句（<=10字）且位于句尾时视作中断；「卡了」仅匹配独立或明确口播中断，防误伤「信用卡了/打卡了」
+            let strongAbortPhrases = ["重说一遍", "重来一遍", "再来一遍", "重新说", "说错了", "念错了", "嘴瓢了", "卡壳了", "剪掉", "重录", "重说", "众说一遍"]
+            let ambiguousSuffixAborts = ["不对", "重来"]
+            let exactCardAborts: Set<String> = ["卡了", "呃卡了", "这里卡了", "刚才卡了", "这卡了", "嘴卡了", "词卡了"]
+            let hasStrongAbort = strongAbortPhrases.contains { strippedAll.contains($0) }
+            let hasAmbiguousAbort = strippedAll.count <= 10 && (
+                exactCardAborts.contains(strippedAll)
+                    || ambiguousSuffixAborts.contains { phrase in
+                        strippedAll == phrase || strippedAll.hasSuffix(phrase) || strippedAll.contains("呃\(phrase)") || strippedAll.contains("恶\(phrase)")
+                    }
+            )
+            let hasAbort = hasStrongAbort || hasAmbiguousAbort
 
             let corePieces = bucket.compactMap { idx -> String? in
                 let clean = stripPunctuationAndSpaces(words[idx].text).lowercased()
@@ -217,8 +228,8 @@ public enum FillerAndRetakeDetector {
         let earlierLen = earlierCore.count
         let laterLen = laterCore.count
 
-        // 1. 半句卡壳重起：前句说到一半停下，后句从头完整重说
-        if earlierLen >= 3, laterLen >= earlierLen,
+        // 1. 半句卡壳重起：要求前句 >= 4 字（避免误伤「第一步…」「今天我…」等 3 字短引导）且前缀重合 >= 75%
+        if earlierLen >= 4, laterLen >= earlierLen,
            Double(prefixLen) / Double(earlierLen) >= 0.75 {
             return true
         }
@@ -235,8 +246,15 @@ public enum FillerAndRetakeDetector {
         if !leftHits.isEmpty && !rightHits.isEmpty && Set(leftHits) != Set(rightHits) {
             return true
         }
-        // 若两句去掉数字/汉字序号后完全相同但包含不同数字（如「第1点要注意」vs「第2点要注意」），视为排比列举
-        let numChars = CharacterSet(charactersIn: "0123456789一二三四五六七八九十甲乙丙ABCabc")
+        // 正则识别任意「第N」序号（涵盖第6点、第10条等，且不误伤英文 A/B/C）
+        let enumPattern = #"第[0-9一二三四五六七八九十百]+"#
+        if let lRange = leftRaw.range(of: enumPattern, options: .regularExpression),
+           let rRange = rightRaw.range(of: enumPattern, options: .regularExpression),
+           leftRaw[lRange] != rightRaw[rRange] {
+            return true
+        }
+        // 若两句去掉中文/阿拉伯数字序号后完全相同但数字不同，视为排比列举
+        let numChars = CharacterSet(charactersIn: "0123456789一二三四五六七八九十百甲乙丙丁")
         let leftNums = String(leftRaw.unicodeScalars.filter { numChars.contains($0) })
         let rightNums = String(rightRaw.unicodeScalars.filter { numChars.contains($0) })
         if !leftNums.isEmpty && !rightNums.isEmpty && leftNums != rightNums {
@@ -255,7 +273,8 @@ public enum FillerAndRetakeDetector {
         shouldCut: Bool
     ) {
         guard !normalizedFillers.isEmpty else { return }
-        let singleCharHesitations: Set<String> = ["呃", "嗯", "额", "噢"]
+        // 移除「额」的无条件豁免（避免分词拆出「名额/金额」时误切正文），仅保留纯发声叹词
+        let singleCharHesitations: Set<String> = ["呃", "嗯", "噢"]
         let multiFillers = normalizedFillers.filter { $0.count >= 2 }.sorted { $0.count > $1.count }
         let singleFillers = Set(normalizedFillers.filter { $0.count == 1 })
 

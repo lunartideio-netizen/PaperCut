@@ -2,15 +2,24 @@ import AppKit
 import PaperCutCore
 import SwiftUI
 
-/// 方案 A 左侧 60%：专业手稿逐字稿编辑区（LazyVStack 长稿虚拟化、播放自动滚屏、双击/多词合并改字、⌥Return 强制断句、NG/口癖一键审阅）
+/// 非可观察坐标缓存盒：彻底消除 @State wordFrames 在滚动/布局时引发的 SwiftUI 重绘风暴
+@MainActor
+private final class WordFrameCache {
+    var frames: [UUID: CGRect] = [:]
+}
+
+/// 方案 A 左侧 59%：专业手稿逐字稿编辑区（LazyVStack 长稿虚拟化、零抖动高亮、跨主题可读气泡、窄窗自适应工具条）
 public struct TranscriptEditorPane: View {
     @Bindable var store: EditorStore
     let palette: PaperCutPalette
 
-    @State private var wordFrames: [UUID: CGRect] = [:]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var frameCache = WordFrameCache()
     @State private var isDraggingSelection: Bool = false
     @State private var isSilencePopoverPresented: Bool = false
     @State private var isSubtitlePopoverPresented: Bool = false
+    @FocusState private var isFindFieldFocused: Bool
+    @FocusState private var isEditWordFieldFocused: Bool
 
     nonisolated private static let manuscriptSpaceName = "PaperCutManuscriptSpace"
 
@@ -34,17 +43,43 @@ public struct TranscriptEditorPane: View {
                     floatingSelectionActionBar
                         .padding(.horizontal, 16)
                         .padding(.bottom, 18)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .animation(.easeOut(duration: 0.16), value: store.selectedWordIDs.isEmpty)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: store.selectedWordIDs.isEmpty)
         }
         .background(palette.canvasBg)
+        .onChange(of: store.isFindReplaceVisible) { _, visible in
+            if visible {
+                isFindFieldFocused = true
+            }
+        }
+        .onChange(of: store.editingWordID) { _, newID in
+            if newID != nil {
+                Task { @MainActor in
+                    isEditWordFieldFocused = true
+                }
+            }
+        }
     }
 
-    // MARK: - 1. 左侧唯一 1 行精简工具条（切气口 · 切 NG · 切口癖 · 核对 | 字幕排版气泡 · 精简统计）
+    // MARK: - 1. 左侧唯一 1 行精简工具条（窄窗自动隐藏尾部冗余统计，杜绝 980px 横向溢出）
 
     private var unifiedManuscriptBar: some View {
+        ViewThatFits(in: .horizontal) {
+            manuscriptBarRow(showTrailingStats: true, compactLabels: false)
+            manuscriptBarRow(showTrailingStats: false, compactLabels: false)
+            manuscriptBarRow(showTrailingStats: false, compactLabels: true)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 42)
+        .background(palette.canvasBg)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(palette.hairline).frame(height: 1)
+        }
+    }
+
+    private func manuscriptBarRow(showTrailingStats: Bool, compactLabels: Bool) -> some View {
         HStack(spacing: 7) {
             // 三连清洗 1：切气口 + 节奏预设气泡
             HStack(spacing: 0) {
@@ -59,17 +94,22 @@ public struct TranscriptEditorPane: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(store.silenceSettings.autoCutSilences ? "关闭自动切气口" : "开启自动切气口")
                 .help("一键开关自动切气口")
 
                 Button {
                     isSilencePopoverPresented.toggle()
                 } label: {
                     HStack(spacing: 3) {
-                        Text(store.silenceSettings.autoCutSilences ? "切气口 · \(store.currentSilencePresetLabel)" : "切气口")
-                            .lineLimit(1)
+                        Text(
+                            store.silenceSettings.autoCutSilences
+                                ? (compactLabels ? "气口·\(store.currentSilencePresetLabel)" : "切气口 · \(store.currentSilencePresetLabel)")
+                                : "切气口"
+                        )
+                        .lineLimit(1)
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8, weight: .bold))
-                            .opacity(0.7)
+                            .opacity(0.75)
                     }
                     .padding(.trailing, 8)
                     .padding(.vertical, 5)
@@ -79,7 +119,7 @@ public struct TranscriptEditorPane: View {
                 .help("切换紧凑 / 标准 / 宽松气口预设或微调声学参数")
             }
             .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(store.silenceSettings.autoCutSilences ? palette.accent : palette.inkSecondary)
+            .foregroundStyle(store.silenceSettings.autoCutSilences ? palette.accentText : palette.inkSecondary)
             .background(
                 store.silenceSettings.autoCutSilences ? palette.accentSoft : palette.surfaceElevated,
                 in: Capsule()
@@ -97,11 +137,11 @@ public struct TranscriptEditorPane: View {
                     HStack(spacing: 4) {
                         Image(systemName: store.autoCleanSettings.autoCutRetakes ? "checkmark.circle.fill" : "circle")
                             .font(.system(size: 10.5, weight: .semibold))
-                        Text("切 NG (\(store.totalRetakeTagCount))")
+                        Text(compactLabels ? "NG(\(store.totalRetakeTagCount))" : "切 NG (\(store.totalRetakeTagCount))")
                             .lineLimit(1)
                     }
                     .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(store.autoCleanSettings.autoCutRetakes ? palette.accent : palette.inkSecondary)
+                    .foregroundStyle(store.autoCleanSettings.autoCutRetakes ? palette.accentText : palette.inkSecondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(
@@ -120,11 +160,11 @@ public struct TranscriptEditorPane: View {
                     HStack(spacing: 4) {
                         Image(systemName: store.autoCleanSettings.autoCutFillers ? "checkmark.circle.fill" : "circle")
                             .font(.system(size: 10.5, weight: .semibold))
-                        Text("切口癖 (\(store.totalFillerTagCount))")
+                        Text(compactLabels ? "口癖(\(store.totalFillerTagCount))" : "切口癖 (\(store.totalFillerTagCount))")
                             .lineLimit(1)
                     }
                     .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(store.autoCleanSettings.autoCutFillers ? palette.accent : palette.inkSecondary)
+                    .foregroundStyle(store.autoCleanSettings.autoCutFillers ? palette.accentText : palette.inkSecondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(
@@ -147,9 +187,10 @@ public struct TranscriptEditorPane: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("上一处自动标删切点")
                         .help("跳到上一处自动标删切点试听")
 
-                        Text("核对 \(min(store.reviewJumpCursor + 1, store.autoCutReviewRanges.count))/\(store.autoCutReviewRanges.count)")
+                        Text("\(compactLabels ? "" : "核对 ")\(min(store.reviewJumpCursor + 1, store.autoCutReviewRanges.count))/\(store.autoCutReviewRanges.count)")
                             .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(palette.inkSecondary)
 
@@ -162,6 +203,7 @@ public struct TranscriptEditorPane: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("下一处自动标删切点")
                         .help("跳到下一处自动标删切点试听")
                     }
                     .padding(.horizontal, 5)
@@ -173,12 +215,12 @@ public struct TranscriptEditorPane: View {
 
             Spacer(minLength: 4)
 
-            // 字幕排版收拢气泡（标点规则 + 每行字数 + 播放自动滚屏跟随）
+            // 字幕排版收拢气泡
             Button {
                 isSubtitlePopoverPresented.toggle()
             } label: {
                 HStack(spacing: 4) {
-                    Text("字幕排版 · \(store.subtitleSettings.maxCharsPerLine)字")
+                    Text(compactLabels ? "字幕·\(store.subtitleSettings.maxCharsPerLine)字" : "字幕排版 · \(store.subtitleSettings.maxCharsPerLine)字")
                         .lineLimit(1)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8, weight: .bold))
@@ -189,6 +231,7 @@ public struct TranscriptEditorPane: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.controlBorder, lineWidth: 0.6))
             }
             .buttonStyle(.plain)
             .fixedSize()
@@ -197,19 +240,13 @@ public struct TranscriptEditorPane: View {
             }
             .help("调整字幕标点策略、每行字数上限与播放自动滚屏")
 
-            if store.deletedWordCount > 0 || store.activeCutSilenceCount > 0 {
+            if showTrailingStats && (store.deletedWordCount > 0 || store.activeCutSilenceCount > 0) {
                 Text("切 \(store.activeCutSilenceCount) 气口 · 删 \(store.deletedWordCount) 词")
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(palette.inkMuted)
                     .lineLimit(1)
                     .fixedSize()
             }
-        }
-        .padding(.horizontal, 16)
-        .frame(height: 42)
-        .background(palette.canvasBg)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(palette.hairline).frame(height: 1)
         }
     }
 
@@ -234,7 +271,7 @@ public struct TranscriptEditorPane: View {
             }
 
             HStack(spacing: 6) {
-                ForEach(EditorStore.SilenceRhythmPreset.allCases) { preset in
+                ForEach(SilenceRhythmPreset.allCases) { preset in
                     let isActive = store.silenceSettings.autoCutSilences && store.activeSilencePreset == preset
                     Button {
                         store.applySilencePreset(preset)
@@ -244,14 +281,14 @@ public struct TranscriptEditorPane: View {
                                 .font(.system(size: 12, weight: .semibold))
                             Text(String(format: "%.2fs", preset.minDuration))
                                 .font(.system(size: 10).monospacedDigit())
-                                .opacity(0.75)
+                                .opacity(0.85)
                         }
-                        .foregroundStyle(isActive ? Color(hex: 0xFAF7F1) : palette.inkPrimary)
+                        .foregroundStyle(isActive ? palette.onAccent : palette.inkPrimary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                         .background(
                             RoundedRectangle(cornerRadius: 7)
-                                .fill(isActive ? palette.accent : palette.surfaceElevated)
+                                .fill(isActive ? palette.accentFill : palette.surfaceElevated)
                         )
                     }
                     .buttonStyle(.plain)
@@ -295,6 +332,8 @@ public struct TranscriptEditorPane: View {
         }
         .padding(14)
         .frame(width: 280)
+        .background(palette.surfaceCard)
+        .preferredColorScheme(store.appearanceMode.preferredColorScheme)
     }
 
     private func popoverSliderRow(
@@ -373,6 +412,8 @@ public struct TranscriptEditorPane: View {
         }
         .padding(14)
         .frame(width: 270)
+        .background(palette.surfaceCard)
+        .preferredColorScheme(store.appearanceMode.preferredColorScheme)
     }
 
     // MARK: - 3. 全局查找替换条
@@ -387,12 +428,13 @@ public struct TranscriptEditorPane: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundStyle(palette.inkPrimary)
+                    .focused($isFindFieldFocused)
                     .onSubmit { store.replaceAllOccurrences() }
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(palette.surfaceCard, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.hairline, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.controlBorder, lineWidth: 1))
             .frame(minWidth: 110, maxWidth: 175)
 
             Image(systemName: "arrow.right")
@@ -408,7 +450,7 @@ public struct TranscriptEditorPane: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .background(palette.surfaceCard, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.hairline, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.controlBorder, lineWidth: 1))
                 .frame(minWidth: 120, maxWidth: 185)
 
             Button(store.replaceQuery.trimmingCharacters(in: .whitespaces).isEmpty ? "批量软删" : "全部替换") {
@@ -420,7 +462,7 @@ public struct TranscriptEditorPane: View {
             if let feedback = store.replaceFeedback {
                 Text(feedback)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(palette.accentText)
                     .lineLimit(1)
                     .fixedSize()
             }
@@ -434,9 +476,12 @@ public struct TranscriptEditorPane: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.inkSecondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(EditorialIconButtonStyle(palette: palette))
             .fixedSize()
+            .accessibilityLabel("关闭查找替换栏")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -446,7 +491,7 @@ public struct TranscriptEditorPane: View {
         }
     }
 
-    // MARK: - 4. 段落级 LazyVStack 虚拟化手稿滚动区（支持播放自动滚屏跟随 + 按住跨词划选）
+    // MARK: - 4. 段落级 LazyVStack 虚拟化手稿滚动区
 
     private var manuscriptScrollArea: some View {
         ScrollViewReader { scrollProxy in
@@ -491,7 +536,7 @@ public struct TranscriptEditorPane: View {
             }
             .onChange(of: store.activePlayingParagraphID) { _, newParaID in
                 guard store.isPlaying, store.autoScrollTranscript, let newParaID else { return }
-                withAnimation(.easeInOut(duration: 0.25)) {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
                     scrollProxy.scrollTo(newParaID, anchor: .center)
                 }
             }
@@ -518,17 +563,16 @@ public struct TranscriptEditorPane: View {
             }
         }
         .onDisappear {
-            // 释放滚出视口段落的几何缓存，长口播保持 O(可见词数) 常量命中开销
             for tok in paragraph.tokens {
                 if case .word(let w) = tok {
-                    wordFrames.removeValue(forKey: w.id)
+                    frameCache.frames.removeValue(forKey: w.id)
                 }
             }
         }
     }
 
     private func hitTestWordID(at point: CGPoint, allowNearestFallback: Bool = false) -> UUID? {
-        for (id, rect) in wordFrames {
+        for (id, rect) in frameCache.frames {
             if rect.insetBy(dx: -3, dy: -4).contains(point) {
                 return id
             }
@@ -536,7 +580,7 @@ public struct TranscriptEditorPane: View {
         guard allowNearestFallback else { return nil }
         var bestID: UUID?
         var bestDist = CGFloat.greatestFiniteMagnitude
-        for (id, rect) in wordFrames {
+        for (id, rect) in frameCache.frames {
             let dy = abs(rect.midY - point.y)
             guard dy < 28 else { continue }
             let dx = max(0, max(rect.minX - point.x, point.x - rect.maxX))
@@ -549,7 +593,7 @@ public struct TranscriptEditorPane: View {
         return bestID
     }
 
-    // MARK: - 5. 单词 Token（零延迟双击改字 + 多词合并改字气泡 + NG/口癖小角标 + ↵ 断句符）
+    // MARK: - 5. 单词 Token（固定字重防抖动 + 主题隔离改字气泡）
 
     private func shouldShowDeletionBadge(at index: Int, in tokens: [ManuscriptToken], for word: TranscriptWord) -> Bool {
         guard word.isDeleted, let reason = word.deletionReason, reason.badgeLabel != nil else {
@@ -591,7 +635,7 @@ public struct TranscriptEditorPane: View {
         } label: {
             HStack(spacing: 2.5) {
                 Text(word.text)
-                    .font(.system(size: 16.5, weight: isPlayingNow ? .semibold : .regular))
+                    .font(.system(size: 16.5, weight: .regular))
                     .foregroundStyle(word.isDeleted ? palette.inkMuted : palette.inkPrimary)
                     .strikethrough(word.isDeleted, color: palette.accent)
                     .fixedSize()
@@ -601,7 +645,7 @@ public struct TranscriptEditorPane: View {
                         .font(.system(size: 9, weight: .bold))
                         .lineLimit(1)
                         .fixedSize()
-                        .foregroundStyle(palette.accent)
+                        .foregroundStyle(palette.accentText)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
                         .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 3))
@@ -609,7 +653,7 @@ public struct TranscriptEditorPane: View {
                     Text("↵")
                         .font(.system(size: 11, weight: .bold))
                         .fixedSize()
-                        .foregroundStyle(palette.accent)
+                        .foregroundStyle(palette.accentText)
                 }
             }
             .fixedSize()
@@ -642,7 +686,7 @@ public struct TranscriptEditorPane: View {
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named(Self.manuscriptSpaceName))
         } action: { newRect in
-            wordFrames[word.id] = newRect
+            frameCache.frames[word.id] = newRect
         }
         .contextMenu {
             if store.selectedWordIDs.count > 1 && store.selectedWordIDs.contains(word.id) {
@@ -675,22 +719,32 @@ public struct TranscriptEditorPane: View {
                         : "修改字幕文字（留空确定即软删）"
                 )
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.inkSecondary)
+
                 HStack(spacing: 6) {
                     TextField("输入修正后的文本", text: $store.editingWordDraft)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.inkPrimary)
+                        .focused($isEditWordFieldFocused)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
                         .frame(width: 205)
+                        .background(palette.canvasBg, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.controlBorder, lineWidth: 1))
                         .onSubmit {
                             store.commitEditingWord()
                         }
+
                     Button("确定") {
                         store.commitEditingWord()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(palette.accent)
+                    .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: true))
                 }
             }
             .padding(12)
+            .background(palette.surfaceCard)
+            .preferredColorScheme(store.appearanceMode.preferredColorScheme)
         }
     }
 
@@ -709,7 +763,7 @@ public struct TranscriptEditorPane: View {
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .lineLimit(1)
             }
-            .foregroundStyle(gap.isCut ? palette.accent : palette.inkSecondary)
+            .foregroundStyle(gap.isCut ? palette.accentText : palette.inkSecondary)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(
@@ -718,15 +772,16 @@ public struct TranscriptEditorPane: View {
             )
             .overlay(
                 Capsule()
-                    .stroke(gap.isCut ? palette.accentBorder : palette.hairline, lineWidth: 1)
+                    .stroke(gap.isCut ? palette.accentBorder : palette.controlBorder, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
         .fixedSize()
         .padding(.horizontal, 3)
+        .accessibilityLabel(gap.isCut ? "已切除的静音段，时长 \(durationStr)，点击切换保留" : "已保留的停顿，时长 \(durationStr)，点击切换切除")
     }
 
-    // MARK: - 转写中 & 空白态提示（极简无废话）
+    // MARK: - 转写中 & 空白态提示
 
     private var transcribingPlaceholderView: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -762,14 +817,23 @@ public struct TranscriptEditorPane: View {
             Text("尚未生成逐字稿")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(palette.inkPrimary)
-            if store.modelState.isReady {
+
+            switch store.modelState {
+            case .ready:
                 Button("使用「\(store.selectedEngine.toolbarShortName)」开始转写") {
                     store.retranscribeCurrentMedia()
                 }
                 .buttonStyle(EditorialPillButtonStyle(palette: palette, isAccent: true))
                 .padding(.top, 2)
-            } else {
-                Text("请打开「设置 (⌘,)」下载或切换至已就绪的本地语音模型。")
+            case .downloading(let progress, let statusText):
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("\(statusText) (\(Int((progress * 100).rounded()))%)，完成后将自动开始转写")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.inkSecondary)
+                }
+            default:
+                Text("请点击顶部「下载」或打开「设置 (⌘,)」切换至已就绪的本地语音模型。")
                     .font(.system(size: 13))
                     .foregroundStyle(palette.inkSecondary)
             }
@@ -779,15 +843,15 @@ public struct TranscriptEditorPane: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.hairline, lineWidth: 1))
     }
 
-    // MARK: - 按需浮出的划词上下文操作胶囊（平时完全隐藏，彻底释放手稿底栏）
+    // MARK: - 按需浮出的划词上下文操作胶囊
 
     private var floatingSelectionActionBar: some View {
         let count = store.selectedWordIDs.count
         let showDeletePrimary = store.selectedWordsHaveUndeleted
         let barBg = palette.isDark ? Color(hex: 0x1A1310) : Color(hex: 0x2E231D)
         let barText = Color(hex: 0xF3EFE6)
-        let barSubText = Color(hex: 0xF3EFE6, opacity: 0.62)
-        let pillBg = Color(hex: 0xF3EFE6, opacity: 0.12)
+        let barSubText = Color(hex: 0xF3EFE6, opacity: 0.72)
+        let pillBg = Color(hex: 0xF3EFE6, opacity: 0.14)
 
         return HStack(spacing: 8) {
             Text("已选 \(count) 词")
@@ -809,10 +873,10 @@ public struct TranscriptEditorPane: View {
             } label: {
                 Text(showDeletePrimary ? "软删 (⌫)" : "恢复 (⌫)")
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color(hex: 0xFAF7F1))
+                    .foregroundStyle(palette.onAccent)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(palette.accent, in: Capsule())
+                    .background(palette.accentFill, in: Capsule())
             }
             .buttonStyle(.plain)
             .fixedSize()
@@ -853,6 +917,7 @@ public struct TranscriptEditorPane: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("取消文字选择")
             .help("取消选择 (Esc)")
         }
         .padding(.leading, 14)
@@ -861,7 +926,7 @@ public struct TranscriptEditorPane: View {
         .background(barBg, in: Capsule())
         .overlay(
             Capsule()
-                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                .stroke(Color.white.opacity(0.12), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(palette.isDark ? 0.36 : 0.22), radius: 14, y: 5)
         .fixedSize()
@@ -877,12 +942,16 @@ public struct EditorialPillButtonStyle: ButtonStyle {
             .font(.system(size: 12, weight: .semibold))
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(isAccent ? Color(hex: 0xFAF7F1) : palette.inkPrimary)
+            .foregroundStyle(isAccent ? palette.onAccent : palette.inkPrimary)
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(isAccent ? palette.accent : palette.surfaceElevated)
+                    .fill(isAccent ? palette.accentFill : palette.surfaceElevated)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(isAccent ? Color.clear : palette.controlBorder, lineWidth: 0.7)
             )
             .opacity(configuration.isPressed ? 0.82 : 1.0)
     }

@@ -557,11 +557,15 @@ struct PaperCutCoreTests {
         #expect(storeList[1]["draft_name"] as? String == "口播样片_纸剪")
         #expect(storeList[2]["draft_name"] as? String == "老草稿")
 
-        // 6. 验证 15ms 微型音频淡化已写入剪映草稿 materials.audio_fades
+        // 6. 验证 15ms 微型音频淡化已写入剪映草稿 materials.audio_fades（首段不淡入、末段不淡出，内部切点 15ms 交叉微淡化）
         let materials = try #require(draftJSON["materials"] as? [String: Any])
         let audioFades = try #require(materials["audio_fades"] as? [[String: Any]])
         #expect(audioFades.count == 2)
-        #expect((audioFades[0]["fade_in_duration"] as? Int64) == 15_000)
+        #expect((audioFades[0]["fade_in_duration"] as? Int64) == 0)
+        #expect((audioFades[0]["fade_out_duration"] as? Int64) == 15_000)
+        #expect((audioFades[1]["fade_in_duration"] as? Int64) == 15_000)
+        #expect((audioFades[1]["fade_out_duration"] as? Int64) == 0)
+        #expect(fm.fileExists(atPath: draftRoot.appendingPathComponent("root_meta_info.papercut.bak").path))
     }
 
     @Test("NG 重说句与口癖识别：精准标删前遍 NG 与口癖、严守排比句保护锁且独立开关不伤手动删词")
@@ -729,5 +733,432 @@ struct PaperCutCoreTests {
         let cleaned = FillerAndRetakeDetector.detectAndApply(in: rawWords, settings: AutoCleanSettings())
         let ngWords = cleaned.filter { $0.deletionReason == .retakeNG && $0.isDeleted }
         #expect(!ngWords.isEmpty)
+    }
+
+    // MARK: - 全面体检专项回归测试（P0 / P1 核心与边界防线）
+
+    @Test("剪映草稿索引损坏保护：损坏 root_meta_info.json 拒绝静默覆盖，且 registerInRootMeta=false 不触碰索引")
+    func jianyingRootMetaCorruptionRefusesOverwriteAndRespectsRegisterFlag() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent("PaperCutCorruptMeta_\(UUID().uuidString.prefix(6))", isDirectory: true)
+        let draftRoot = sandbox.appendingPathComponent("com.lveditor.draft", isDirectory: true)
+        try fm.createDirectory(at: draftRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: sandbox) }
+
+        let corruptURL = draftRoot.appendingPathComponent("root_meta_info.json")
+        try Data("{not-valid-json".utf8).write(to: corruptURL)
+
+        let mediaURL = sandbox.appendingPathComponent("clip.mp4")
+        try Data("fake-mp4".utf8).write(to: mediaURL)
+        let meta = MediaMetadata(url: mediaURL, duration: 5.0, naturalSize: CGSize(width: 1920, height: 1080), frameRate: 30, hasVideoTrack: true, hasAudioTrack: true)
+        let keeps = [TimeIntervalRange(start: 0.0, end: 4.0)]
+
+        // 1. registerInRootMeta: true 遇到损坏索引必须抛错，绝不静默清空旧索引
+        #expect(throws: Error.self) {
+            _ = try JianyingDraftExporter.exportDraft(
+                sourceURL: mediaURL,
+                metadata: meta,
+                keepRanges: keeps,
+                cues: [],
+                draftRootURL: draftRoot,
+                registerInRootMeta: true
+            )
+        }
+        #expect(try String(contentsOf: corruptURL, encoding: .utf8) == "{not-valid-json")
+
+        // 2. registerInRootMeta: false 允许安全写入独立草稿目录且不修改损坏的 root_meta_info.json
+        let safeResult = try JianyingDraftExporter.exportDraft(
+            sourceURL: mediaURL,
+            metadata: meta,
+            keepRanges: keeps,
+            cues: [],
+            draftRootURL: draftRoot,
+            registerInRootMeta: false
+        )
+        #expect(fm.fileExists(atPath: safeResult.draftFolderURL.appendingPathComponent("draft_info.json").path))
+        #expect(try String(contentsOf: corruptURL, encoding: .utf8) == "{not-valid-json")
+    }
+
+    @Test("剪映纯音频草稿导出：使用 music 材质与 audio 轨道，并对异常 FPS 安全兜底")
+    func jianyingAudioOnlyDraftUsesMusicMaterialAndClampsInvalidFPS() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent("PaperCutAudioDraft_\(UUID().uuidString.prefix(6))", isDirectory: true)
+        let draftRoot = sandbox.appendingPathComponent("com.lveditor.draft", isDirectory: true)
+        try fm.createDirectory(at: draftRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: sandbox) }
+
+        let audioURL = sandbox.appendingPathComponent("podcast.m4a")
+        try Data("fake-audio".utf8).write(to: audioURL)
+        let meta = MediaMetadata(url: audioURL, duration: 8.0, naturalSize: .zero, frameRate: .nan, hasVideoTrack: false, hasAudioTrack: true)
+        let keeps = [TimeIntervalRange(start: 0.5, end: 4.5)]
+
+        let artifacts = try JianyingDraftExporter.exportDraft(
+            sourceURL: audioURL,
+            metadata: meta,
+            keepRanges: keeps,
+            cues: [],
+            draftRootURL: draftRoot
+        )
+        let infoData = try Data(contentsOf: artifacts.draftFolderURL.appendingPathComponent("draft_info.json"))
+        let json = try #require(try JSONSerialization.jsonObject(with: infoData) as? [String: Any])
+        #expect((json["fps"] as? Double) == 30.0)
+
+        let tracks = try #require(json["tracks"] as? [[String: Any]])
+        #expect(tracks.first?["type"] as? String == "audio")
+
+        let materials = try #require(json["materials"] as? [String: Any])
+        let audios = try #require(materials["audios"] as? [[String: Any]])
+        #expect(audios.count == 1)
+        #expect(audios[0]["type"] as? String == "music")
+    }
+
+    @Test("SubprocessRunner 异步取消：任务取消立即终止子进程并抛出 CancellationError")
+    func subprocessRunnerCancellationTerminatesCleanly() async throws {
+        let start = Date()
+        let task = Task {
+            try await SubprocessRunner.run(executableURL: URL(fileURLWithPath: "/bin/sleep"), arguments: ["15"])
+        }
+        try await Task.sleep(for: .milliseconds(120))
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            let elapsed = Date().timeIntervalSince(start)
+            #expect(elapsed < 3.0)
+        }
+    }
+
+    @Test("时间轴单调前缀最大值二分跳过与短存活词防吞保护")
+    func timelineSplicerMonotonicSkipAndShortWordProtection() {
+        // 嵌套重叠切除区：[0, 10] 吞没 [2, 3]，在 t=5.0 仍必须正确跳至 10.0
+        let overlappingCuts = [
+            TimeIntervalRange(start: 0.0, end: 10.0),
+            TimeIntervalRange(start: 2.0, end: 3.0),
+            TimeIntervalRange(start: 12.0, end: 15.0)
+        ]
+        let skip = TimelineSplicer.skipTargetIfInCut(currentTime: 5.0, cutRanges: overlappingCuts)
+        #expect(skip != nil && abs((skip ?? 0) - 10.0) < 0.001)
+
+        // 25ms 存活短词两侧紧邻切除区：保护该短词不被 30ms 合并阈值或 <35ms 过滤误删
+        let shortWord = TranscriptWord(text: "对", start: 1.000, end: 1.025, isDeleted: false)
+        let cuts = [
+            TimeIntervalRange(start: 0.500, end: 1.000),
+            TimeIntervalRange(start: 1.025, end: 1.500)
+        ]
+        let keeps = TimelineSplicer.computeKeepRanges(totalDuration: 2.0, cutRanges: cuts, protectedWords: [shortWord])
+        let hasProtectedSlice = keeps.contains { $0.start <= 1.001 && $0.end >= 1.024 }
+        #expect(hasProtectedSlice == true)
+    }
+
+    @Test("ExportTimeMapper O(log K) 与线性重映射完全一致")
+    func exportTimeMapperMatchesLinearRemap() {
+        var keeps: [TimeIntervalRange] = []
+        for idx in 0..<120 {
+            let s = Double(idx) * 2.0
+            keeps.append(TimeIntervalRange(start: s, end: s + 1.35))
+        }
+        let mapper = TimelineSplicer.ExportTimeMapper(keepRanges: keeps)
+        #expect(abs(mapper.totalDuration - TimelineSplicer.totalKeptDuration(keeps)) < 0.0001)
+
+        for probe in [0.0, 0.5, 1.35, 1.8, 40.2, 121.1, 239.3, 300.0] {
+            let fast = mapper.map(probe)
+            let slow = TimelineSplicer.remapToExportTime(probe, keepRanges: keeps)
+            #expect(abs(fast - slow) < 0.0001)
+        }
+    }
+
+    @Test("手稿段落构建：严格弱序防崩溃且段落 ID 锚定首个词 UUID")
+    func manuscriptParagraphStrictOrderingAndWordAnchoredID() {
+        let w1 = TranscriptWord(text: "第一句", start: 1.0, end: 1.5)
+        let w2 = TranscriptWord(text: "第二句", start: 1.5, end: 2.0)
+        // 故意塞入与首词起止完全同时间戳的静音，验证排序器满足严格弱序且段落 ID 锚定 w1
+        let leadingSilence = SilenceGap(rawStart: 0.0, rawEnd: 1.0, effectiveStart: 0.1, effectiveEnd: 0.9, isCut: true)
+        let tieSilence = SilenceGap(rawStart: 1.0, rawEnd: 1.0, effectiveStart: 1.0, effectiveEnd: 1.0, isCut: false)
+
+        let parasWithLeading = TimelineSplicer.buildManuscriptParagraphs(words: [w1, w2], silences: [leadingSilence, tieSilence])
+        let parasWithoutLeading = TimelineSplicer.buildManuscriptParagraphs(words: [w1, w2], silences: [])
+
+        #expect(parasWithLeading.count == 1)
+        #expect(parasWithLeading[0].id == parasWithoutLeading[0].id)
+        #expect(parasWithLeading[0].id == "para-w-\(w1.id.uuidString)")
+    }
+
+    @Test("静音检测防重复 UUID 与切换节奏预设强制重置手动保留态")
+    func silenceDetectorUniqueUUIDOnSplitAndPresetReset() {
+        // 先构造一段宽静音 [0.4s, 2.4s]，再人为在中间插高能量将其劈成两段，验证不会复用同一个 old.id
+        var rmsWide = Array(repeating: Float(-12.0), count: 140)
+        for idx in 20..<120 { rmsWide[idx] = -50.0 }
+        let wfWide = WaveformEnvelope(binDuration: 0.02, peaks: rmsWide.map { _ in Float(0.1) }, rmsDB: rmsWide, totalDuration: 2.8)
+        let initial = SilenceDetector.detect(in: wfWide, settings: SilenceSettings(thresholdDB: -35, minDuration: 0.3, paddingMs: 50, autoCutSilences: true))
+        #expect(initial.count == 1)
+
+        var rmsSplit = rmsWide
+        for idx in 60..<80 { rmsSplit[idx] = -10.0 }
+        let wfSplit = WaveformEnvelope(binDuration: 0.02, peaks: rmsSplit.map { _ in Float(0.1) }, rmsDB: rmsSplit, totalDuration: 2.8)
+        let splitGaps = SilenceDetector.detect(in: wfSplit, settings: SilenceSettings(thresholdDB: -35, minDuration: 0.3, paddingMs: 50, autoCutSilences: true), previousGaps: initial)
+        #expect(splitGaps.count == 2)
+        #expect(splitGaps[0].id != splitGaps[1].id)
+
+        // 手动改为保留后，resetCutStates=true 应重置为跟随预设 autoCutSilences=true
+        var manuallyKept = splitGaps
+        manuallyKept[0].isCut = false
+        let afterPreset = SilenceDetector.detect(
+            in: wfSplit,
+            settings: SilenceSettings(thresholdDB: -32, minDuration: 0.3, paddingMs: 55, autoCutSilences: true),
+            previousGaps: manuallyKept,
+            resetCutStates: true
+        )
+        let allCut = afterPreset.allSatisfy { $0.isCut }
+        #expect(allCut)
+    }
+
+    @Test("SilenceRhythmPreset 匹配与自定义回退")
+    func silenceRhythmPresetMatching() {
+        for preset in SilenceRhythmPreset.allCases {
+            let s = SilenceSettings(thresholdDB: preset.thresholdDB, minDuration: preset.minDuration, paddingMs: preset.paddingMs, autoCutSilences: true)
+            #expect(SilenceRhythmPreset.matching(s) == preset)
+        }
+        let custom = SilenceSettings(thresholdDB: -44, minDuration: 0.9, paddingMs: 180, autoCutSilences: true)
+        #expect(SilenceRhythmPreset.matching(custom) == nil)
+    }
+
+    @Test("查找替换边界：空串替换标记 manual、严禁跨已删词或大间隙误合并、保留强制断句")
+    func transcriptReplacerManualReasonAndAdjacencyGuard() {
+        let words = [
+            TranscriptWord(text: "好", start: 0.0, end: 0.2),
+            TranscriptWord(text: "废话", start: 0.25, end: 0.8, isDeleted: true, deletionReason: .manual),
+            TranscriptWord(text: "吧", start: 0.85, end: 1.0),
+            TranscriptWord(text: "剪", start: 2.0, end: 2.2),
+            TranscriptWord(text: "映", start: 2.22, end: 2.5, manualLineBreakAfter: true)
+        ]
+
+        // 「好」与「吧」之间隔着已删除词且不物理相邻，绝不能被跨词合并为「好吧」
+        let noCrossMerge = TranscriptReplacer.replaceAll(in: words, find: "好吧", replace: "行")
+        #expect(noCrossMerge.hitCount == 0)
+
+        // 真正紧邻的「剪」+「映」合并后必须保留末尾词的 manualLineBreakAfter
+        let merged = TranscriptReplacer.replaceAll(in: words, find: "剪映", replace: "剪映专业版")
+        #expect(merged.hitCount == 1)
+        #expect(merged.updatedWords.last?.text == "剪映专业版")
+        #expect(merged.updatedWords.last?.manualLineBreakAfter == true)
+
+        // 替换为空串必须打上 deletionReason == .manual
+        let deleted = TranscriptReplacer.replaceAll(in: merged.updatedWords, find: "剪映专业版", replace: "")
+        #expect(deleted.hitCount == 1)
+        #expect(deleted.updatedWords.last?.isDeleted == true)
+        #expect(deleted.updatedWords.last?.deletionReason == .manual)
+    }
+
+    @Test("NG 与口癖误杀防线：正常「不对」「信用卡了」「名额」「第6点」均不受伤")
+    func fillerAndRetakeFalsePositiveGuards() {
+        let words = [
+            TranscriptWord(text: "这样做其实不对的，", start: 0.0, end: 1.2),
+            TranscriptWord(text: "我刚办了信用卡了，", start: 1.4, end: 2.6),
+            TranscriptWord(text: "名额", start: 2.8, end: 3.1),
+            TranscriptWord(text: "只剩三个了。", start: 3.1, end: 4.0),
+            TranscriptWord(text: "第6点是剪辑很快，", start: 4.3, end: 5.5),
+            TranscriptWord(text: "第7点是字幕很准。", start: 5.7, end: 6.9),
+            // 仅 2 字相同前缀不应误判为短前缀重启
+            TranscriptWord(text: "今天很好。", start: 7.2, end: 8.0),
+            TranscriptWord(text: "今天我们讲一下剪辑。", start: 8.2, end: 9.8)
+        ]
+
+        let result = FillerAndRetakeDetector.detectAndApply(in: words, settings: AutoCleanSettings(autoCutRetakes: true, autoCutFillers: true))
+        #expect(result.allSatisfy { !$0.isDeleted })
+    }
+
+    @Test("字幕时间钳位与严格不重叠，超长词切分保留强制断句标记")
+    func subtitleFormatterClampsAndPreventsOverlap() {
+        let words = [
+            TranscriptWord(text: "这是一个非常非常长超过行宽限制的连续超级词组", start: 0.0, end: 2.0, manualLineBreakAfter: true),
+            TranscriptWord(text: "紧跟其后的第二句", start: 2.0, end: 3.2)
+        ]
+        let keeps = [TimeIntervalRange(start: 0.0, end: 3.0)] // 故意截短至 3.0s
+        let cues = SubtitleFormatter.buildCues(
+            words: words,
+            keepRanges: keeps,
+            settings: SubtitleSettings(punctuationPolicy: .keepAll, maxCharsPerLine: 10)
+        )
+        #expect(cues.count >= 3)
+        for i in 0..<cues.count {
+            #expect(cues[i].end <= 3.0001)
+            if i + 1 < cues.count {
+                #expect(cues[i].end <= cues[i + 1].start + 0.0001)
+            }
+        }
+    }
+
+    @Test("Codable 畸形数据反序列化不变量钳位")
+    func codableMalformedJSONClampsInvariants() throws {
+        let badRange = try JSONDecoder().decode(TimeIntervalRange.self, from: Data(#"{"start":8.0,"end":3.0}"#.utf8))
+        #expect(badRange.start == 8.0 && badRange.end == 8.0)
+
+        let badSilence = try JSONDecoder().decode(
+            SilenceSettings.self,
+            from: Data(#"{"thresholdDB":20,"minDuration":-5,"paddingMs":9999,"autoCutSilences":true}"#.utf8)
+        )
+        #expect(badSilence.thresholdDB <= -10.0)
+        #expect(badSilence.minDuration >= 0.1)
+        #expect(badSilence.paddingMs <= 400.0)
+
+        let badSubtitle = try JSONDecoder().decode(
+            SubtitleSettings.self,
+            from: Data(#"{"punctuationPolicy":"stripAll","maxCharsPerLine":999}"#.utf8)
+        )
+        #expect(badSubtitle.maxCharsPerLine == 40)
+    }
+
+    @Test("工程持久化：损坏索引备份重建、旧快照清理与 schemaVersion 严格校验")
+    func projectPersistenceCorruptRebuildStaleCleanupAndSchemaCheck() throws {
+        let fm = FileManager.default
+        let cachesBase = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let testBox = cachesBase.appendingPathComponent("PaperCutPersistEdge_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let projectsRoot = testBox.appendingPathComponent("Projects", isDirectory: true)
+        try fm.createDirectory(at: projectsRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: testBox) }
+
+        let media = testBox.appendingPathComponent("demo_edge.mp4")
+        try Data("v1".utf8).write(to: media)
+        let id1 = try #require(ProjectPersistenceService.mediaIdentity(for: media))
+        let meta = MediaMetadata(url: media, duration: 10, naturalSize: CGSize(width: 1920, height: 1080), frameRate: 30, hasVideoTrack: true, hasAudioTrack: true)
+        let wf = WaveformEnvelope(binDuration: 0.02, peaks: [0.5], rmsDB: [-20], totalDuration: 10)
+        let snap1 = ProjectSnapshot(
+            id: id1.id,
+            mediaPath: media.standardizedFileURL.path,
+            mediaFileSize: id1.size,
+            mediaModifiedTimestamp: id1.modifiedTimestamp,
+            metadata: meta,
+            waveform: wf,
+            words: [TranscriptWord(text: "测试", start: 0.1, end: 0.8)],
+            silences: [],
+            silenceSettings: SilenceSettings(),
+            subtitleSettings: SubtitleSettings(),
+            autoCleanSettings: AutoCleanSettings(),
+            engineKind: .senseVoice,
+            lastPlayheadTime: 1.0
+        )
+        let list1 = try ProjectPersistenceService.saveSnapshot(snap1, roughCutDuration: 9.0, savedPercentage: 10, rootDirectory: projectsRoot)
+        #expect(list1.count == 1)
+
+        // 破坏 recent_projects.json -> listRecentProjects 应自动备份并从 *.papercut.json 重建
+        let indexURL = projectsRoot.appendingPathComponent("recent_projects.json")
+        try Data("{corrupt".utf8).write(to: indexURL)
+        let rebuilt = ProjectPersistenceService.listRecentProjects(rootDirectory: projectsRoot)
+        #expect(rebuilt.count == 1)
+        #expect(rebuilt[0].id == id1.id)
+        #expect(fm.fileExists(atPath: projectsRoot.appendingPathComponent("recent_projects.corrupt.json").path))
+
+        // 同路径视频变化后保存新快照 -> 旧 ID 的 .papercut.json 必须被自动删除
+        try Data("v2-longer-content".utf8).write(to: media)
+        let id2 = try #require(ProjectPersistenceService.mediaIdentity(for: media))
+        #expect(id2.id != id1.id)
+        let snap2 = ProjectSnapshot(
+            id: id2.id,
+            mediaPath: media.standardizedFileURL.path,
+            mediaFileSize: id2.size,
+            mediaModifiedTimestamp: id2.modifiedTimestamp,
+            metadata: meta,
+            waveform: wf,
+            words: [TranscriptWord(text: "新版", start: 0.1, end: 0.8)],
+            silences: [],
+            silenceSettings: SilenceSettings(),
+            subtitleSettings: SubtitleSettings(),
+            autoCleanSettings: AutoCleanSettings(),
+            engineKind: .senseVoice,
+            lastPlayheadTime: 2.0
+        )
+        _ = try ProjectPersistenceService.saveSnapshot(snap2, roughCutDuration: 8.0, savedPercentage: 20, rootDirectory: projectsRoot)
+        #expect(!fm.fileExists(atPath: projectsRoot.appendingPathComponent("\(id1.id).papercut.json").path))
+        #expect(fm.fileExists(atPath: projectsRoot.appendingPathComponent("\(id2.id).papercut.json").path))
+
+        // schemaVersion 不匹配时 loadSnapshot(byID:) 必须返回 nil
+        let futureSnap = ProjectSnapshot(
+            schemaVersion: 99,
+            id: "future_schema_id",
+            mediaPath: media.standardizedFileURL.path,
+            mediaFileSize: id2.size,
+            mediaModifiedTimestamp: id2.modifiedTimestamp,
+            metadata: meta,
+            waveform: wf,
+            words: [],
+            silences: [],
+            silenceSettings: SilenceSettings(),
+            subtitleSettings: SubtitleSettings(),
+            autoCleanSettings: AutoCleanSettings(),
+            engineKind: .senseVoice,
+            lastPlayheadTime: 0
+        )
+        let futureData = try JSONEncoder().encode(futureSnap)
+        try futureData.write(to: projectsRoot.appendingPathComponent("future_schema_id.papercut.json"))
+        #expect(ProjectPersistenceService.loadSnapshot(byID: "future_schema_id", rootDirectory: projectsRoot) == nil)
+    }
+
+    @Test("导出器边界：0 段保留拒绝导出 + 纯音频 M4A 无视频轨端到端导出")
+    func roughCutExporterEmptyKeepRejectionAndAudioOnlyM4AExport() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("PaperCutAudioOnlyExp_\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: dir)
+            AudioWaveformExtractor.cleanupTemporaryFiles()
+        }
+
+        // 生成纯音频 16kHz PCM WAV 文件用于测试纯音频导入与 M4A 导出
+        let wavURL = dir.appendingPathComponent("voice_only.wav")
+        try makeSilentVoiceWAV(at: wavURL, durationSec: 2.0)
+
+        let payload = try await AudioWaveformExtractor.extract(from: wavURL)
+        #expect(payload.metadata.hasVideoTrack == false)
+        #expect(payload.metadata.hasAudioTrack == true)
+
+        // 1. 0 段保留必须拒绝并抛出 nothingLeftToExport
+        do {
+            _ = try await RoughCutExporter.export(
+                sourceURL: wavURL,
+                metadata: payload.metadata,
+                keepRanges: [],
+                cues: [],
+                customOutputDirectory: dir,
+                onProgress: { _ in }
+            )
+            Issue.record("Expected nothingLeftToExport error")
+        } catch PaperCutDomainError.nothingLeftToExport {
+            // expected
+        }
+
+        // 2. 正常纯音频片段导出为 .m4a + .srt
+        let keeps = [TimeIntervalRange(start: 0.2, end: 1.5)]
+        let cues = [SubtitleCue(id: 1, start: 0.0, end: 1.2, sourceStart: 0.2, sourceEnd: 1.4, text: "纯音频播客测试")]
+        let artifacts = try await RoughCutExporter.export(
+            sourceURL: wavURL,
+            metadata: payload.metadata,
+            keepRanges: keeps,
+            cues: cues,
+            customOutputDirectory: dir,
+            onProgress: { _ in }
+        )
+        #expect(artifacts.videoURL.pathExtension.lowercased() == "m4a")
+        #expect(fm.fileExists(atPath: artifacts.videoURL.path))
+        #expect(fm.fileExists(atPath: artifacts.srtURL.path))
+    }
+
+    private func makeSilentVoiceWAV(at url: URL, durationSec: Double) throws {
+        let sampleRate: Double = 16_000
+        let frameCount = AVAudioFrameCount(sampleRate * durationSec)
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+            throw PaperCutDomainError.exportFailed(reason: "WAV buffer init failed")
+        }
+        buffer.frameLength = frameCount
+        if let ch = buffer.int16ChannelData?[0] {
+            for i in 0..<Int(frameCount) {
+                let t = Double(i) / sampleRate
+                ch[i] = Int16(sin(2.0 * .pi * 440.0 * t) * 4000.0)
+            }
+        }
+        let file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
+        try file.write(from: buffer)
     }
 }

@@ -9,7 +9,7 @@ public enum ProjectPersistenceService {
     private static let indexFileName = "recent_projects.json"
     private static let maxRecentProjects = 30
 
-    /// 解析当前生效的工程快照库目录（支持自定义覆盖 → 外置 `/Volumes/Files/PaperCut/Projects` → Application Support 兜底）
+    /// 解析当前生效的工程快照库目录（若用户明确指定的外置卷已拔出，仍保留目标路径而绝不静默脑裂回写主硬盘）
     public static func resolveProjectsRootDirectory(customOverride: URL? = nil) -> URL {
         let fm = FileManager.default
         var isDir: ObjCBool = false
@@ -20,13 +20,7 @@ public enum ProjectPersistenceService {
 
         if let savedPath = UserDefaults.standard.string(forKey: customRootDefaultsKey),
            !savedPath.isEmpty {
-            let parentExists = fm.fileExists(
-                atPath: URL(fileURLWithPath: savedPath).deletingLastPathComponent().path,
-                isDirectory: &isDir
-            )
-            if parentExists || fm.fileExists(atPath: savedPath) {
-                return URL(fileURLWithPath: savedPath, isDirectory: true)
-            }
+            return URL(fileURLWithPath: savedPath, isDirectory: true)
         }
 
         if fm.fileExists(atPath: "/Volumes/Files", isDirectory: &isDir), isDir.boolValue {
@@ -36,6 +30,17 @@ public enum ProjectPersistenceService {
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.temporaryDirectory
         return appSupport.appendingPathComponent("PaperCut/Projects", isDirectory: true)
+    }
+
+    /// 校验目标保存目录所在外置卷是否已挂载（防止向 `/Volumes/<未挂载卷>` 误建空文件夹或写入失败）
+    public static func isTargetVolumeMounted(for directory: URL) -> Bool {
+        let path = directory.standardizedFileURL.path
+        guard path.hasPrefix("/Volumes/") else { return true }
+        let comps = path.split(separator: "/")
+        guard comps.count >= 2 else { return false }
+        let volumeRoot = "/Volumes/\(comps[1])"
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: volumeRoot, isDirectory: &isDir) && isDir.boolValue
     }
 
     /// 读取媒体文件指纹（标准化路径 + 字节数 + 修改时间）并派生稳定快照 ID
@@ -76,24 +81,33 @@ public enum ProjectPersistenceService {
         return snapshot
     }
 
-    /// 按快照 ID 直接加载工程（供首页「最近粗剪列表」点击续剪）
+    /// 按快照 ID 直接加载工程（强制校验 schemaVersion 一致性）
     public static func loadSnapshot(byID id: String, rootDirectory: URL? = nil) -> ProjectSnapshot? {
         let root = resolveProjectsRootDirectory(customOverride: rootDirectory)
+        guard isTargetVolumeMounted(for: root) else { return nil }
         let snapshotURL = root.appendingPathComponent("\(id).papercut.json")
         guard let data = try? Data(contentsOf: snapshotURL) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(ProjectSnapshot.self, from: data)
+        guard let snapshot = try? decoder.decode(ProjectSnapshot.self, from: data),
+              snapshot.schemaVersion == ProjectSnapshot.currentSchemaVersion else {
+            return nil
+        }
+        return snapshot
     }
 
-    /// 原子保存完整工程快照并同步更新首页最近工程索引
+    /// 原子保存完整工程快照并同步更新首页最近工程索引，返回更新后的最近列表避免二次读盘
+    @discardableResult
     public static func saveSnapshot(
         _ snapshot: ProjectSnapshot,
         roughCutDuration: Double,
         savedPercentage: Int,
         rootDirectory: URL? = nil
-    ) throws {
+    ) throws -> [SavedProjectSummary] {
         let root = resolveProjectsRootDirectory(customOverride: rootDirectory)
+        guard isTargetVolumeMounted(for: root) else {
+            throw PaperCutDomainError.exportFailed(reason: "工程自动保存库所在外置硬盘未挂载（\(root.path)），请插好硬盘或更换保存库目录")
+        }
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
 
@@ -125,7 +139,13 @@ public enum ProjectPersistenceService {
         )
 
         var list = listRecentProjects(rootDirectory: root)
-        // 同一原视频路径只保留最新一条摘要，避免列表重复堆积
+        // 替换同路径旧记录时同步删除旧 ID 快照文件，防磁盘孤儿积累
+        let replacedIDs = list
+            .filter { $0.mediaPath == summary.mediaPath && $0.id != summary.id }
+            .map(\.id)
+        for oldID in replacedIDs {
+            try? fm.removeItem(at: root.appendingPathComponent("\(oldID).papercut.json"))
+        }
         list.removeAll { $0.id == summary.id || $0.mediaPath == summary.mediaPath }
         list.insert(summary, at: 0)
 
@@ -140,21 +160,90 @@ public enum ProjectPersistenceService {
         let indexURL = root.appendingPathComponent(indexFileName)
         let indexData = try encoder.encode(list)
         try indexData.write(to: indexURL, options: .atomic)
+        return list
     }
 
-    /// 读取最近粗剪工程列表（按最近修改时间倒序）
+    /// 读取最近粗剪工程列表（索引损坏时自动备份 .corrupt.json 并从磁盘 *.papercut.json 重建，绝不静默清空）
     public static func listRecentProjects(rootDirectory: URL? = nil) -> [SavedProjectSummary] {
         let root = resolveProjectsRootDirectory(customOverride: rootDirectory)
+        guard isTargetVolumeMounted(for: root) else { return [] }
+        let fm = FileManager.default
         let indexURL = root.appendingPathComponent(indexFileName)
-        guard let data = try? Data(contentsOf: indexURL) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([SavedProjectSummary].self, from: data)) ?? []
+
+        if fm.fileExists(atPath: indexURL.path) {
+            if let data = try? Data(contentsOf: indexURL),
+               let decoded = try? decoder.decode([SavedProjectSummary].self, from: data) {
+                return decoded
+            }
+            // 索引文件存在但已损坏：先留备份再从磁盘快照重建
+            let corruptBackup = root.appendingPathComponent("recent_projects.corrupt.json")
+            try? fm.removeItem(at: corruptBackup)
+            try? fm.copyItem(at: indexURL, to: corruptBackup)
+            return rebuildIndexFromSnapshots(in: root)
+        }
+        return []
+    }
+
+    private static func rebuildIndexFromSnapshots(in root: URL) -> [SavedProjectSummary] {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else {
+            return []
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var rebuilt: [SavedProjectSummary] = []
+
+        for url in urls where url.lastPathComponent.hasSuffix(".papercut.json") {
+            guard let data = try? Data(contentsOf: url),
+                  let snap = try? decoder.decode(ProjectSnapshot.self, from: data),
+                  snap.schemaVersion == ProjectSnapshot.currentSchemaVersion else {
+                continue
+            }
+            let cuts = TimelineSplicer.computeCutRanges(
+                totalDuration: snap.metadata.duration,
+                words: snap.words,
+                silences: snap.silences,
+                wordCutPaddingMs: snap.autoCleanSettings.wordCutPaddingMs
+            )
+            let keeps = TimelineSplicer.computeKeepRanges(totalDuration: snap.metadata.duration, cutRanges: cuts)
+            let roughDur = TimelineSplicer.totalKeptDuration(keeps)
+            let savedPct = snap.metadata.duration > 0
+                ? Int(round(max(0, 1.0 - roughDur / snap.metadata.duration) * 100))
+                : 0
+            let retakeCount = snap.words.reduce(0) { $0 + (($1.isDeleted && $1.deletionReason == .retakeNG) ? 1 : 0) }
+            let fillerCount = snap.words.reduce(0) { $0 + (($1.isDeleted && $1.deletionReason == .filler) ? 1 : 0) }
+            rebuilt.append(
+                SavedProjectSummary(
+                    id: snap.id,
+                    mediaPath: snap.mediaPath,
+                    mediaDisplayName: URL(fileURLWithPath: snap.mediaPath).lastPathComponent,
+                    originalDuration: snap.metadata.duration,
+                    roughCutDuration: roughDur,
+                    savedPercentage: savedPct,
+                    engineKind: snap.engineKind,
+                    retakeCutCount: retakeCount,
+                    fillerCutCount: fillerCount,
+                    updatedAt: snap.updatedAt
+                )
+            )
+        }
+        rebuilt.sort { $0.updatedAt > $1.updatedAt }
+        let trimmed = Array(rebuilt.prefix(maxRecentProjects))
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let indexData = try? encoder.encode(trimmed) {
+            try? indexData.write(to: root.appendingPathComponent(indexFileName), options: .atomic)
+        }
+        return trimmed
     }
 
     /// 删除指定工程快照及最近列表记录
-    public static func removeProject(id: String, rootDirectory: URL? = nil) {
+    @discardableResult
+    public static func removeProject(id: String, rootDirectory: URL? = nil) -> [SavedProjectSummary] {
         let root = resolveProjectsRootDirectory(customOverride: rootDirectory)
+        guard isTargetVolumeMounted(for: root) else { return [] }
         let fm = FileManager.default
         try? fm.removeItem(at: root.appendingPathComponent("\(id).papercut.json"))
 
@@ -165,5 +254,6 @@ public enum ProjectPersistenceService {
         if let indexData = try? encoder.encode(list) {
             try? indexData.write(to: root.appendingPathComponent(indexFileName), options: .atomic)
         }
+        return list
     }
 }

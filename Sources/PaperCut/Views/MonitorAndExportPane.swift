@@ -2,11 +2,46 @@ import AppKit
 import PaperCutCore
 import SwiftUI
 
-/// 方案 A 右侧 40%：深焦炭褐自适应大画布视频监视器 + 紧凑波形条 + 极简剪映状态栏（未导出时零废话占高）
+/// 60Hz 独立时间码叶子视图：将高频刷新严格隔离在单行文本内，杜绝拖累父监视器与静态波形重绘
+private struct TimecodeReadoutView: View {
+    let playhead: PlayheadClock
+    let totalDuration: Double
+    let color: Color
+
+    var body: some View {
+        Text("\(TimecodeFormatter.precise(playhead.currentTime)) / \(TimecodeFormatter.mmss(totalDuration))")
+            .font(.system(size: 12, weight: .medium, design: .monospaced))
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .fixedSize()
+    }
+}
+
+/// 60Hz 独立迷你波形播放头指针叠层：静态波形 Canvas 全程零重绘
+private struct MiniWaveformPlayheadOverlay: View {
+    let playhead: PlayheadClock
+    let totalDuration: Double
+    let width: CGFloat
+    let height: CGFloat
+    let accentColor: Color
+
+    var body: some View {
+        let ratio = totalDuration > 0 ? min(max(0, playhead.currentTime / totalDuration), 1) : 0
+        let x = min(max(0, CGFloat(ratio) * width - 1), max(0, width - 2))
+        Rectangle()
+            .fill(accentColor)
+            .frame(width: 2, height: height)
+            .offset(x: x)
+            .allowsHitTesting(false)
+    }
+}
+
+/// 方案 A 右侧 41%：深焦炭褐自适应大画布视频监视器 + 紧凑波形条 + 极简剪映状态栏
 public struct MonitorAndExportPane: View {
     @Bindable var store: EditorStore
     let palette: PaperCutPalette
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let rates: [Float] = [1.0, 1.25, 1.5, 2.0]
 
     public init(store: EditorStore, palette: PaperCutPalette) {
@@ -15,17 +50,20 @@ public struct MonitorAndExportPane: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             videoMonitorCard
                 .layoutPriority(1)
 
             transportControlBar
 
-            miniWaveformCard
+            // 展开底部通栏波形轴时自动收起迷你波形卡，彻底释放 980×640 窄高窗口纵向空间
+            if !store.isWaveformDrawerExpanded {
+                miniWaveformCard
+            }
 
             exportHandoffSection
         }
-        .padding(18)
+        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(palette.monitorBg)
     }
@@ -35,7 +73,7 @@ public struct MonitorAndExportPane: View {
     private var videoMonitorCard: some View {
         ZStack(alignment: .bottom) {
             RoundedRectangle(cornerRadius: 10)
-                .fill(Color(hex: 0x17110E))
+                .fill(palette.monitorSurface)
 
             if let meta = store.metadata {
                 if meta.hasVideoTrack {
@@ -56,17 +94,17 @@ public struct MonitorAndExportPane: View {
                 if let sub = store.activeSubtitlePreviewText, !sub.isEmpty {
                     Text(sub)
                         .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(Color(hex: 0xFAF7F1))
+                        .foregroundStyle(palette.onAccent)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
-                        .background(Color.black.opacity(0.66), in: RoundedRectangle(cornerRadius: 5))
+                        .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 5))
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 16)
+                        .padding(.bottom, 14)
                 }
             }
         }
-        .frame(minHeight: 220, maxHeight: .infinity)
+        .frame(minHeight: 140, maxHeight: .infinity)
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .stroke(Color.white.opacity(0.08), lineWidth: 1)
@@ -76,16 +114,19 @@ public struct MonitorAndExportPane: View {
     // MARK: - 2. 播放控制与自动跳过开关
 
     private var transportControlBar: some View {
-        VStack(spacing: 9) {
-            HStack(spacing: 12) {
+        VStack(spacing: 8) {
+            HStack(spacing: 11) {
                 Button {
                     store.skip(by: -3)
                 } label: {
                     Image(systemName: "gobackward.3")
                         .font(.system(size: 13, weight: .medium))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(palette.monitorText)
+                .accessibilityLabel("后退 3 秒")
                 .help("后退 3 秒")
 
                 Button {
@@ -93,11 +134,12 @@ public struct MonitorAndExportPane: View {
                 } label: {
                     Image(systemName: store.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(Color(hex: 0xFAF7F1))
+                        .foregroundStyle(palette.onAccent)
                         .frame(width: 34, height: 34)
-                        .background(palette.accent, in: Circle())
+                        .background(palette.accentFill, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(store.isPlaying ? "暂停播放" : "开始播放")
                 .help("播放 / 暂停 (Space)")
 
                 Button {
@@ -105,16 +147,21 @@ public struct MonitorAndExportPane: View {
                 } label: {
                     Image(systemName: "goforward.3")
                         .font(.system(size: 13, weight: .medium))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(palette.monitorText)
+                .accessibilityLabel("前进 3 秒")
                 .help("前进 3 秒")
 
-                Text("\(TimecodeFormatter.precise(store.currentTime)) / \(TimecodeFormatter.mmss(store.metadata?.duration ?? 0))")
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(palette.monitorMuted)
+                TimecodeReadoutView(
+                    playhead: store.playhead,
+                    totalDuration: store.metadata?.duration ?? 0,
+                    color: palette.monitorMuted
+                )
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Menu {
                     ForEach(rates, id: \.self) { r in
@@ -132,6 +179,7 @@ public struct MonitorAndExportPane: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .accessibilityLabel("播放倍速，当前 \(String(format: "%.2g", store.playbackRate)) 倍")
             }
 
             HStack {
@@ -144,11 +192,27 @@ public struct MonitorAndExportPane: View {
                 .tint(palette.accent)
 
                 Spacer()
+
+                if store.isWaveformDrawerExpanded {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                            store.isWaveformDrawerExpanded = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "rectangle.bottomhalf.filled")
+                            Text("收起波形轴 (W)")
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.accentText)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
     }
 
-    // MARK: - 3. 紧凑全局切点迷你波形条
+    // MARK: - 3. 紧凑全局切点迷你波形条（静态波形与 60Hz 指针严格分层）
 
     private var miniWaveformCard: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -158,47 +222,53 @@ public struct MonitorAndExportPane: View {
                     .foregroundStyle(palette.monitorMuted)
                 Spacer()
                 Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                         store.isWaveformDrawerExpanded.toggle()
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: store.isWaveformDrawerExpanded ? "rectangle.bottomhalf.filled" : "waveform.path.ecg.rectangle")
-                        Text(store.isWaveformDrawerExpanded ? "收起波形轴 (W)" : "展开波形轴 (W)")
+                        Image(systemName: "waveform.path.ecg.rectangle")
+                        Text("展开波形轴 (W)")
                     }
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(Color(hex: 0xF48455))
                 }
                 .buttonStyle(.plain)
             }
 
             GeometryReader { geo in
-                Canvas { context, size in
-                    guard let wf = store.waveform, wf.totalDuration > 0, !wf.peaks.isEmpty else { return }
+                ZStack(alignment: .leading) {
+                    Canvas { context, size in
+                        guard let wf = store.waveform, wf.totalDuration > 0, !wf.peaks.isEmpty else { return }
 
-                    for cut in store.cutRanges {
-                        let x1 = CGFloat(cut.start / wf.totalDuration) * size.width
-                        let x2 = CGFloat(cut.end / wf.totalDuration) * size.width
-                        let rect = CGRect(x: x1, y: 0, width: max(1.5, x2 - x1), height: size.height)
-                        context.fill(Path(rect), with: .color(Color(hex: 0xD9541E, opacity: 0.30)))
+                        for cut in store.cutRanges {
+                            let x1 = CGFloat(cut.start / wf.totalDuration) * size.width
+                            let x2 = CGFloat(cut.end / wf.totalDuration) * size.width
+                            let rect = CGRect(x: x1, y: 0, width: max(1.5, x2 - x1), height: size.height)
+                            context.fill(Path(rect), with: .color(palette.accent.opacity(0.32)))
+                        }
+
+                        let barCount = max(40, Int(size.width / 3))
+                        let step = max(1, wf.peaks.count / barCount)
+                        let midY = size.height * 0.5
+
+                        for b in 0..<barCount {
+                            let sampleIdx = min(wf.peaks.count - 1, b * step)
+                            let amp = CGFloat(wf.peaks[sampleIdx])
+                            let barH = max(2, amp * (size.height * 0.84))
+                            let x = (CGFloat(b) / CGFloat(barCount)) * size.width
+                            let barRect = CGRect(x: x, y: midY - barH * 0.5, width: 1.8, height: barH)
+                            context.fill(Path(roundedRect: barRect, cornerRadius: 0.9), with: .color(palette.monitorText.opacity(0.78)))
+                        }
                     }
 
-                    let barCount = max(40, Int(size.width / 3))
-                    let step = max(1, wf.peaks.count / barCount)
-                    let midY = size.height * 0.5
-
-                    for b in 0..<barCount {
-                        let sampleIdx = min(wf.peaks.count - 1, b * step)
-                        let amp = CGFloat(wf.peaks[sampleIdx])
-                        let barH = max(2, amp * (size.height * 0.84))
-                        let x = (CGFloat(b) / CGFloat(barCount)) * size.width
-                        let barRect = CGRect(x: x, y: midY - barH * 0.5, width: 1.8, height: barH)
-                        context.fill(Path(roundedRect: barRect, cornerRadius: 0.9), with: .color(Color(hex: 0xF3EFE6, opacity: 0.78)))
-                    }
-
-                    let playX = CGFloat(store.currentTime / wf.totalDuration) * size.width
-                    let needle = CGRect(x: min(max(0, playX - 1), size.width - 2), y: 0, width: 2, height: size.height)
-                    context.fill(Path(needle), with: .color(Color(hex: 0xD9541E)))
+                    MiniWaveformPlayheadOverlay(
+                        playhead: store.playhead,
+                        totalDuration: store.waveform?.totalDuration ?? store.metadata?.duration ?? 0,
+                        width: geo.size.width,
+                        height: geo.size.height,
+                        accentColor: palette.accent
+                    )
                 }
                 .contentShape(Rectangle())
                 .gesture(
@@ -210,7 +280,7 @@ public struct MonitorAndExportPane: View {
                         }
                 )
             }
-            .frame(height: 42)
+            .frame(height: 40)
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .background(palette.monitorCard, in: RoundedRectangle(cornerRadius: 8))
@@ -227,7 +297,7 @@ public struct MonitorAndExportPane: View {
                 } label: {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(store.resolvedJianyingDraftRoot != nil ? Color(hex: 0x4E9A59) : palette.accent)
+                            .fill(store.resolvedJianyingDraftRoot != nil ? Color(hex: 0x69C177) : Color(hex: 0xF48455))
                             .frame(width: 6, height: 6)
                         Text(store.resolvedJianyingDraftRoot != nil ? "剪映草稿库已连接" : "点击指定剪映草稿库")
                             .lineLimit(1)
@@ -248,7 +318,7 @@ public struct MonitorAndExportPane: View {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.seal.fill")
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(palette.accent)
+                        .foregroundStyle(Color(hex: 0x69C177))
                     VStack(alignment: .leading, spacing: 2) {
                         Text("已导入剪映草稿「\(draft.draftName)」")
                             .font(.system(size: 12, weight: .semibold))
@@ -264,10 +334,10 @@ public struct MonitorAndExportPane: View {
                         store.openJianyingApp()
                     }
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color(hex: 0xFAF7F1))
+                    .foregroundStyle(palette.onAccent)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4.5)
-                    .background(palette.accent, in: RoundedRectangle(cornerRadius: 6))
+                    .background(palette.accentFill, in: RoundedRectangle(cornerRadius: 6))
                     .buttonStyle(.plain)
 
                     Button {
@@ -276,8 +346,11 @@ public struct MonitorAndExportPane: View {
                         Image(systemName: "folder")
                             .font(.system(size: 12.5))
                             .foregroundStyle(palette.monitorMuted)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("在访达中查看剪映草稿目录")
                     .help("在访达 (Finder) 中查看该剪映草稿目录")
                 }
                 .padding(.horizontal, 12)
@@ -302,7 +375,7 @@ public struct MonitorAndExportPane: View {
                             store.cancelExport()
                         }
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.accent)
+                        .foregroundStyle(Color(hex: 0xF48455))
                         .buttonStyle(.plain)
                     }
                     ProgressView(value: store.exportProgress)
@@ -359,8 +432,11 @@ public struct MonitorAndExportPane: View {
                 Image(systemName: "arrow.up.forward.square")
                     .font(.system(size: 12.5))
                     .foregroundStyle(palette.monitorMuted)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("在访达中显示 \(title)")
             .help("在访达 (Finder) 中显示")
         }
         .padding(.horizontal, 11)

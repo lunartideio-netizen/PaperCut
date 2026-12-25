@@ -135,6 +135,20 @@ public enum RoughCutExporter {
             compVideo = track
         }
 
+        let srcAudioRange: CMTimeRange
+        if let loadedAudioRange = try? await srcAudio.load(.timeRange) {
+            srcAudioRange = loadedAudioRange
+        } else {
+            let assetDur = try await asset.load(.duration)
+            srcAudioRange = CMTimeRange(start: .zero, duration: assetDur)
+        }
+        let srcVideoRange: CMTimeRange?
+        if let srcVideo {
+            srcVideoRange = try? await srcVideo.load(.timeRange)
+        } else {
+            srcVideoRange = nil
+        }
+
         var insertCursor = CMTime.zero
         let timescale: CMTimeScale = 600
         let fadeSec = max(0, min(0.05, audioCrossfadeMs / 1000.0))
@@ -146,14 +160,19 @@ public enum RoughCutExporter {
             let start = CMTime(seconds: range.start, preferredTimescale: timescale)
             let duration = CMTime(seconds: range.duration, preferredTimescale: timescale)
             guard duration.seconds >= 0.02 else { continue }
-            let cmRange = CMTimeRange(start: start, duration: duration)
+            var cmRange = CMTimeRange(start: start, duration: duration).intersection(srcAudioRange)
+            if let srcVideoRange {
+                cmRange = cmRange.intersection(srcVideoRange)
+            }
+            guard cmRange.isValid, !cmRange.isEmpty, cmRange.duration.seconds >= 0.02 else { continue }
 
             try compAudio.insertTimeRange(cmRange, of: srcAudio, at: insertCursor)
             if let srcVideo, let compVideo {
                 try compVideo.insertTimeRange(cmRange, of: srcVideo, at: insertCursor)
             }
 
-            if fadeSec >= 0.004, duration.seconds >= fadeSec * 4 {
+            let insertedDuration = cmRange.duration
+            if fadeSec >= 0.004, insertedDuration.seconds >= fadeSec * 4 {
                 let fadeCM = CMTime(seconds: fadeSec, preferredTimescale: timescale)
                 if segIdx > 0 {
                     audioParams.setVolumeRamp(
@@ -164,7 +183,7 @@ public enum RoughCutExporter {
                     appliedAudioRamps = true
                 }
                 if segIdx + 1 < keepRanges.count {
-                    let fadeOutStart = CMTimeSubtract(CMTimeAdd(insertCursor, duration), fadeCM)
+                    let fadeOutStart = CMTimeSubtract(CMTimeAdd(insertCursor, insertedDuration), fadeCM)
                     audioParams.setVolumeRamp(
                         fromStartVolume: 1.0,
                         toEndVolume: 0.0,
@@ -173,7 +192,7 @@ public enum RoughCutExporter {
                     appliedAudioRamps = true
                 }
             }
-            insertCursor = CMTimeAdd(insertCursor, duration)
+            insertCursor = CMTimeAdd(insertCursor, insertedDuration)
         }
 
         try? FileManager.default.removeItem(at: outputURL)
@@ -222,7 +241,7 @@ public enum RoughCutExporter {
         return fixed
     }
 
-    // MARK: - FFmpeg + h264_videotoolbox 硬件加速兜底（支持任务取消杀进程）
+    // MARK: - FFmpeg + h264_videotoolbox 硬件加速兜底（使用 -filter_complex_script 规避 ARG_MAX + 分批 concat + 严格取消）
 
     private static func exportViaFFmpegVideoToolbox(
         sourceURL: URL,
@@ -232,28 +251,109 @@ public enum RoughCutExporter {
         audioCrossfadeMs: Double,
         onProgress: @Sendable @escaping (Double) -> Void
     ) async throws {
-        let candidates = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
-        guard let ffmpegPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+        guard let ffmpegPath = SubprocessRunner.locateFFmpeg() else {
             throw PaperCutDomainError.exportFailed(reason: "AVFoundation 导出未通过且未检测到本地 FFmpeg")
         }
 
         try? FileManager.default.removeItem(at: outputURL)
+        let maxSegmentsPerBatch = 60
+        if keepRanges.count <= maxSegmentsPerBatch {
+            onProgress(0.35)
+            try await runSingleFFmpegBatch(
+                ffmpegPath: ffmpegPath,
+                sourceURL: sourceURL,
+                hasVideoTrack: hasVideoTrack,
+                ranges: keepRanges,
+                isFirstBatch: true,
+                isLastBatch: true,
+                outputURL: outputURL,
+                audioCrossfadeMs: audioCrossfadeMs
+            )
+            onProgress(0.99)
+            return
+        }
 
+        // 长视频（>60 段）：按批导出再通过 concat demuxer 无重编码拼接，防止 filtergraph OOM
+        let fm = FileManager.default
+        let stagingDir = fm.temporaryDirectory.appendingPathComponent("PaperCutFFBatch_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stagingDir) }
+
+        let totalBatches = Int(ceil(Double(keepRanges.count) / Double(maxSegmentsPerBatch)))
+        var partURLs: [URL] = []
+        let ext = hasVideoTrack ? "mp4" : "m4a"
+
+        for batchIdx in 0..<totalBatches {
+            try Task.checkCancellation()
+            let startIdx = batchIdx * maxSegmentsPerBatch
+            let endIdx = min(keepRanges.count, startIdx + maxSegmentsPerBatch)
+            let slice = Array(keepRanges[startIdx..<endIdx])
+            let partURL = stagingDir.appendingPathComponent(String(format: "part_%03d.%@", batchIdx, ext))
+            try await runSingleFFmpegBatch(
+                ffmpegPath: ffmpegPath,
+                sourceURL: sourceURL,
+                hasVideoTrack: hasVideoTrack,
+                ranges: slice,
+                isFirstBatch: batchIdx == 0,
+                isLastBatch: batchIdx == totalBatches - 1,
+                outputURL: partURL,
+                audioCrossfadeMs: audioCrossfadeMs
+            )
+            partURLs.append(partURL)
+            onProgress(0.2 + 0.72 * (Double(batchIdx + 1) / Double(totalBatches)))
+        }
+
+        let listFile = stagingDir.appendingPathComponent("concat_list.txt")
+        let listContent = partURLs.map { url -> String in
+            let escaped = url.path.replacingOccurrences(of: "'", with: "'\\''")
+            return "file '\(escaped)'"
+        }.joined(separator: "\n")
+        try listContent.write(to: listFile, atomically: true, encoding: .utf8)
+
+        let concatRes = try await SubprocessRunner.run(
+            executableURL: URL(fileURLWithPath: ffmpegPath),
+            arguments: [
+                "-y",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", listFile.path,
+                "-c", "copy",
+                outputURL.path
+            ],
+            captureStdout: false,
+            captureStderr: true
+        )
+        guard concatRes.terminationStatus == 0, fm.fileExists(atPath: outputURL.path) else {
+            let errLog = String(data: concatRes.stderr, encoding: .utf8) ?? "FFmpeg concat exit \(concatRes.terminationStatus)"
+            throw PaperCutDomainError.exportFailed(reason: String(errLog.suffix(400)))
+        }
+        onProgress(0.99)
+    }
+
+    private static func runSingleFFmpegBatch(
+        ffmpegPath: String,
+        sourceURL: URL,
+        hasVideoTrack: Bool,
+        ranges: [TimeIntervalRange],
+        isFirstBatch: Bool,
+        isLastBatch: Bool,
+        outputURL: URL,
+        audioCrossfadeMs: Double
+    ) async throws {
         var filterParts: [String] = []
         var concatInputs = ""
-
         let fadeSec = max(0, min(0.05, audioCrossfadeMs / 1000.0))
 
-        for (idx, r) in keepRanges.enumerated() {
+        for (idx, r) in ranges.enumerated() {
             let s = String(format: "%.4f", r.start)
             let e = String(format: "%.4f", r.end)
             var aFilter = "[0:a]atrim=start=\(s):end=\(e),asetpts=PTS-STARTPTS"
             if fadeSec >= 0.004, r.duration >= fadeSec * 4 {
                 let fStr = String(format: "%.4f", fadeSec)
-                if idx > 0 {
+                if idx > 0 || !isFirstBatch {
                     aFilter += ",afade=t=in:st=0:d=\(fStr)"
                 }
-                if idx + 1 < keepRanges.count {
+                if idx + 1 < ranges.count || !isLastBatch {
                     let outSt = String(format: "%.4f", max(0, r.duration - fadeSec))
                     aFilter += ",afade=t=out:st=\(outSt):d=\(fStr)"
                 }
@@ -271,13 +371,17 @@ public enum RoughCutExporter {
         }
 
         if hasVideoTrack {
-            filterParts.append("\(concatInputs)concat=n=\(keepRanges.count):v=1:a=1[outv][outa]")
+            filterParts.append("\(concatInputs)concat=n=\(ranges.count):v=1:a=1[outv][outa]")
         } else {
-            filterParts.append("\(concatInputs)concat=n=\(keepRanges.count):v=0:a=1[outa]")
+            filterParts.append("\(concatInputs)concat=n=\(ranges.count):v=0:a=1[outa]")
         }
 
-        let filterGraph = filterParts.joined(separator: ";")
-        var args: [String] = ["-y", "-i", sourceURL.path, "-filter_complex", filterGraph]
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("papercut_filter_\(UUID().uuidString.prefix(8)).txt")
+        try filterParts.joined(separator: ";\n").write(to: scriptURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: scriptURL) }
+
+        var args: [String] = ["-y", "-i", sourceURL.path, "-filter_complex_script", scriptURL.path]
         if hasVideoTrack {
             args += [
                 "-map", "[outv]",
@@ -294,31 +398,16 @@ public enum RoughCutExporter {
             args += ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k", outputURL.path]
         }
 
-        onProgress(0.35)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: ffmpegPath)
-        process.arguments = args
-        let errPipe = Pipe()
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = errPipe
-
-        let procBox = ProcessCancelBox(process: process)
-        return try await withTaskCancellationHandler {
-            try process.run()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-
-            if Task.isCancelled {
-                throw CancellationError()
-            }
-            guard process.terminationStatus == 0,
-                  FileManager.default.fileExists(atPath: outputURL.path) else {
-                let errLog = String(data: errData, encoding: .utf8) ?? "FFmpeg exit \(process.terminationStatus)"
-                throw PaperCutDomainError.exportFailed(reason: String(errLog.suffix(400)))
-            }
-            onProgress(0.99)
-        } onCancel: {
-            procBox.terminate()
+        let res = try await SubprocessRunner.run(
+            executableURL: URL(fileURLWithPath: ffmpegPath),
+            arguments: args,
+            captureStdout: false,
+            captureStderr: true
+        )
+        guard res.terminationStatus == 0,
+              FileManager.default.fileExists(atPath: outputURL.path) else {
+            let errLog = String(data: res.stderr, encoding: .utf8) ?? "FFmpeg exit \(res.terminationStatus)"
+            throw PaperCutDomainError.exportFailed(reason: String(errLog.suffix(400)))
         }
     }
 }
@@ -327,12 +416,4 @@ private final class ExportSessionCancelBox: @unchecked Sendable {
     private let session: AVAssetExportSession
     init(session: AVAssetExportSession) { self.session = session }
     func cancel() { session.cancelExport() }
-}
-
-private final class ProcessCancelBox: @unchecked Sendable {
-    private let process: Process
-    init(process: Process) { self.process = process }
-    func terminate() {
-        if process.isRunning { process.terminate() }
-    }
 }

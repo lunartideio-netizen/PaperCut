@@ -102,7 +102,12 @@ public struct AppleSpeechTranscriber: TranscriberProtocol {
             throw PaperCutDomainError.unsupportedChineseLocale
         }
 
-        try await ensureLocaleSlotReserved(supportedLocale)
+        let createdReservation = try await reserveLocaleIfNeeded(supportedLocale)
+        defer {
+            if createdReservation {
+                Task { _ = await AssetInventory.release(reservedLocale: supportedLocale) }
+            }
+        }
         let transcriber = makeTranscriber(locale: supportedLocale)
 
         guard let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) else {
@@ -121,12 +126,17 @@ public struct AppleSpeechTranscriber: TranscriberProtocol {
                     ? "正在下载中文离线语音包（\(percent)% · \(extra!)）"
                     : "正在下载中文离线语音包（\(percent)%）…"
                 onProgress(fraction, desc)
-                try? await Task.sleep(for: .milliseconds(120))
+                try? await Task.sleep(for: .milliseconds(160))
             }
         }
         defer { pollTask.cancel() }
 
-        try await request.downloadAndInstall()
+        let progressCancelBox = ProgressCancelBox(progress: request.progress)
+        try await withTaskCancellationHandler {
+            try await request.downloadAndInstall()
+        } onCancel: {
+            progressCancelBox.cancel()
+        }
         onProgress(1.0, "中文离线语音包安装完成，全程可断网使用")
     }
 
@@ -144,7 +154,12 @@ public struct AppleSpeechTranscriber: TranscriberProtocol {
             throw PaperCutDomainError.unsupportedChineseLocale
         }
 
-        try await ensureLocaleSlotReserved(supportedLocale)
+        let createdReservation = try await reserveLocaleIfNeeded(supportedLocale)
+        defer {
+            if createdReservation {
+                Task { _ = await AssetInventory.release(reservedLocale: supportedLocale) }
+            }
+        }
         let transcriber = makeTranscriber(locale: supportedLocale)
 
         // 转写前确认模型确实已就绪，缺失则立即转入模型下载引导而非硬崩
@@ -163,36 +178,42 @@ public struct AppleSpeechTranscriber: TranscriberProtocol {
 
         onProgress(0.02)
 
-        let collectorTask = Task<[TranscriptWord], any Error> {
-            var allWords: [TranscriptWord] = []
-            for try await result in transcriber.results {
-                guard result.isFinal else { continue }
-                let segmentWords = Self.extractGranularWords(from: result)
-                allWords.append(contentsOf: segmentWords)
+        let rawWords: [TranscriptWord] = try await withTaskCancellationHandler {
+            async let collected: [TranscriptWord] = {
+                var allWords: [TranscriptWord] = []
+                for try await result in transcriber.results {
+                    try Task.checkCancellation()
+                    guard result.isFinal else { continue }
+                    let segmentWords = Self.extractGranularWords(from: result)
+                    allWords.append(contentsOf: segmentWords)
 
-                if totalDuration > 0 {
-                    let endSeconds = result.range.end.seconds
-                    if endSeconds.isFinite && endSeconds > 0 {
-                        onProgress(min(0.98, max(0.03, endSeconds / totalDuration)))
+                    if totalDuration > 0 {
+                        let endSeconds = result.range.end.seconds
+                        if endSeconds.isFinite && endSeconds > 0 {
+                            onProgress(min(0.98, max(0.03, endSeconds / totalDuration)))
+                        }
                     }
                 }
+                return allWords
+            }()
+
+            do {
+                if let lastTime = try await analyzer.analyzeSequence(from: audioFile) {
+                    try await analyzer.finalizeAndFinish(through: lastTime)
+                } else {
+                    try await analyzer.finalizeAndFinishThroughEndOfInput()
+                }
+            } catch {
+                await analyzer.cancelAndFinishNow()
+                _ = try? await collected
+                throw error
             }
-            return allWords
+
+            return try await collected
+        } onCancel: {
+            Task { await analyzer.cancelAndFinishNow() }
         }
 
-        do {
-            if let lastTime = try await analyzer.analyzeSequence(from: audioFile) {
-                try await analyzer.finalizeAndFinish(through: lastTime)
-            } else {
-                try await analyzer.finalizeAndFinishThroughEndOfInput()
-            }
-        } catch {
-            collectorTask.cancel()
-            await analyzer.cancelAndFinishNow()
-            throw error
-        }
-
-        let rawWords = try await collectorTask.value
         onProgress(1.0)
 
         let cleaned = Self.normalizeChronology(rawWords, maxDuration: totalDuration)
@@ -211,7 +232,7 @@ public struct AppleSpeechTranscriber: TranscriberProtocol {
             }
         }
         let all = await SpeechTranscriber.supportedLocales
-        return all.first { $0.language.languageCode?.identifier.hasPrefix("zh") == true }
+        return all.first { $0.language.languageCode?.identifier == "zh" }
     }
 
     private func makeTranscriber(locale: Locale) -> SpeechTranscriber {
@@ -221,18 +242,13 @@ public struct AppleSpeechTranscriber: TranscriberProtocol {
         return SpeechTranscriber(locale: locale, preset: preset)
     }
 
-    private func ensureLocaleSlotReserved(_ locale: Locale) async throws {
+    /// 仅记录并释放本次调用新建的 locale 槽位，绝不强删其他功能已保留的语言槽位
+    private func reserveLocaleIfNeeded(_ locale: Locale) async throws -> Bool {
         let reserved = await AssetInventory.reservedLocales
-        if reserved.contains(where: { $0.identifier == locale.identifier }) {
-            return
+        if reserved.contains(where: { $0.identifier(.bcp47) == locale.identifier(.bcp47) }) {
+            return false
         }
-        if reserved.count >= AssetInventory.maximumReservedLocales {
-            for existing in reserved where existing.identifier != locale.identifier {
-                _ = await AssetInventory.release(reservedLocale: existing)
-                break
-            }
-        }
-        _ = try await AssetInventory.reserve(locale: locale)
+        return try await AssetInventory.reserve(locale: locale)
     }
 
     /// 从 AttributedString runs 中提取精细中文词汇 + 标点与精确起止时间
@@ -298,7 +314,10 @@ public struct AppleSpeechTranscriber: TranscriberProtocol {
                 continue
             }
 
-            let totalWeight = max(1, subTokens.reduce(0) { $0 + max(1, $1.count) })
+            let totalWeight = max(1, subTokens.reduce(0) { acc, tok in
+                acc + (isPurePunctuation(tok) ? 0 : max(1, tok.count))
+            })
+            let lastSpokenIndex = subTokens.lastIndex { !isPurePunctuation($0) } ?? (subTokens.count - 1)
             let span = max(0.02, slice.end - slice.start)
             var cursor = slice.start
 
@@ -308,7 +327,7 @@ public struct AppleSpeechTranscriber: TranscriberProtocol {
                     continue
                 }
                 let weight = Double(max(1, token.count))
-                let pieceDuration = (i == subTokens.count - 1)
+                let pieceDuration = (i == lastSpokenIndex)
                     ? max(0.01, slice.end - cursor)
                     : span * (weight / Double(totalWeight))
                 let nextCursor = min(slice.end, cursor + pieceDuration)
@@ -383,7 +402,7 @@ public struct AppleSpeechTranscriber: TranscriberProtocol {
     private static func normalizeChronology(_ words: [TranscriptWord], maxDuration: Double) -> [TranscriptWord] {
         guard !words.isEmpty else { return [] }
         let sorted = words.sorted {
-            if abs($0.start - $1.start) > 0.001 { return $0.start < $1.start }
+            if $0.start != $1.start { return $0.start < $1.start }
             return $0.end < $1.end
         }
         let upper = maxDuration > 0 ? maxDuration : (sorted.last?.end ?? 0)
@@ -397,4 +416,10 @@ public struct AppleSpeechTranscriber: TranscriberProtocol {
         }
         return result
     }
+}
+
+private final class ProgressCancelBox: @unchecked Sendable {
+    private let progress: Progress
+    init(progress: Progress) { self.progress = progress }
+    func cancel() { progress.cancel() }
 }

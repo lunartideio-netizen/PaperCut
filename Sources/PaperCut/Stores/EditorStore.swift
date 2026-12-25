@@ -7,12 +7,44 @@ import PaperCutCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// 60Hz 播放头独立可观察时钟：将高频时间跳动严格隔离在极小叶子视图内，避免触发大面板 / Canvas 重绘
+@MainActor
+@Observable
+public final class PlayheadClock {
+    public var currentTime: Double = 0
+    /// 3Hz 量化桶（仅用于底部放大波形轴的播放跟随滚动）
+    public var scrollBucket3Hz: Int = 0
+
+    public init() {}
+
+    public func update(_ seconds: Double) {
+        currentTime = seconds
+        let bucket = Int(seconds * 3.0)
+        if scrollBucket3Hz != bucket {
+            scrollBucket3Hz = bucket
+        }
+    }
+}
+
 @MainActor
 @Observable
 public final class EditorStore {
+    // MARK: - 独立 60Hz 播放头时钟
+    public let playhead = PlayheadClock()
+
+    /// 便捷读写代理（不直接挂载在 EditorStore 存储属性上，避免 60Hz 刷新污染 EditorStore 观察者）
+    public var currentTime: Double {
+        get { playhead.currentTime }
+        set { playhead.update(newValue) }
+    }
+
     // MARK: - 外观与布局状态（A + C 融合）
     public var appearanceMode: ThemeAppearanceMode = .light {
-        didSet { UserDefaults.standard.set(appearanceMode.rawValue, forKey: "PaperCut.appearanceMode") }
+        didSet {
+            if !isInitializing {
+                UserDefaults.standard.set(appearanceMode.rawValue, forKey: "PaperCut.appearanceMode")
+            }
+        }
     }
     public var isWaveformDrawerExpanded: Bool = false
     public var waveformZoom: Double = 1.0
@@ -25,41 +57,43 @@ public final class EditorStore {
     // MARK: - 三档语音引擎选择、外置目录授权与下载状态
     public var selectedEngine: SpeechEngineKind = .senseVoice {
         didSet {
-            UserDefaults.standard.set(selectedEngine.rawValue, forKey: "PaperCut.selectedEngine")
-            if selectedEngine != oldValue {
-                Task { await refreshModelStatus() }
+            if !isInitializing {
+                UserDefaults.standard.set(selectedEngine.rawValue, forKey: "PaperCut.selectedEngine")
             }
         }
     }
-    /// 当前已加载逐字稿由哪个引擎生成（若切换了新引擎且新引擎就绪，顶栏提示可一键重转写）
+    /// 当前已加载逐字稿由哪个引擎生成（若切换了新引擎且新引擎就绪，设置页支持一键重转写）
     public private(set) var transcribedEngineOfCurrentMedia: SpeechEngineKind?
     public var modelState: ModelAvailabilityState = .checking
     public var activeError: PaperCutUserError?
     public var showTechnicalErrorDetail: Bool = false
 
+    // MARK: - 缓存的环境路径与就绪状态（杜绝 SwiftUI body 同步磁盘 I/O）
+    public private(set) var resolvedProjectsRootDirectory: URL = ProjectPersistenceService.resolveProjectsRootDirectory(customOverride: nil)
+    public private(set) var resolvedExternalModelsDirectory: URL?
+    public private(set) var resolvedJianyingDraftRoot: URL?
+    public private(set) var engineReadiness: [SpeechEngineKind: Bool] = [:]
+    public private(set) var recentProjectMediaAvailable: [String: Bool] = [:]
+    public var autoSaveErrorMessage: String?
+
     // MARK: - 工程自动保存与首页最近列表
     public private(set) var recentProjects: [SavedProjectSummary] = []
     public var customProjectsRoot: URL? {
         didSet {
+            guard !isInitializing else { return }
             if let path = customProjectsRoot?.standardizedFileURL.path {
                 UserDefaults.standard.set(path, forKey: ProjectPersistenceService.customRootDefaultsKey)
             } else {
                 UserDefaults.standard.removeObject(forKey: ProjectPersistenceService.customRootDefaultsKey)
             }
+            resolvedProjectsRootDirectory = ProjectPersistenceService.resolveProjectsRootDirectory(customOverride: customProjectsRoot)
             refreshRecentProjects()
         }
     }
 
-    public var resolvedProjectsRootDirectory: URL {
-        ProjectPersistenceService.resolveProjectsRootDirectory(customOverride: customProjectsRoot)
-    }
-
-    public var resolvedExternalModelsDirectory: URL? {
-        ExternalModelManager.authorizedModelsRootDirectory()
-    }
-
     // MARK: - 媒体、逐字稿、静音与 NG/口癖设置
     public private(set) var metadata: MediaMetadata?
+    public private(set) var pendingImportFilename: String?
     public private(set) var extractedWAVURL: URL?
     public private(set) var waveform: WaveformEnvelope?
     public private(set) var words: [TranscriptWord] = []
@@ -68,6 +102,7 @@ public final class EditorStore {
     public var silenceSettings = SilenceSettings()
     public var autoCleanSettings = AutoCleanSettings() {
         didSet {
+            guard !isInitializing, !isRestoringSnapshot else { return }
             if let encoded = try? JSONEncoder().encode(autoCleanSettings) {
                 UserDefaults.standard.set(encoded, forKey: "PaperCut.autoCleanSettings")
             }
@@ -75,6 +110,7 @@ public final class EditorStore {
     }
     public var subtitleSettings = SubtitleSettings() {
         didSet {
+            guard !isInitializing, !isRestoringSnapshot else { return }
             if subtitleSettings != oldValue {
                 rebuildSubtitleCacheOnly()
                 scheduleDebouncedAutoSave()
@@ -105,9 +141,15 @@ public final class EditorStore {
 
     @ObservationIgnored private var cachedActiveSortedWords: [TranscriptWord] = []
     @ObservationIgnored private var wordToParagraphID: [UUID: String] = [:]
+    @ObservationIgnored private var wordIndexByID: [UUID: Int] = [:]
 
     // MARK: - 选择、连续拖选与多词合并改字状态
-    public var selectedWordIDs: Set<UUID> = []
+    public var selectedWordIDs: Set<UUID> = [] {
+        didSet {
+            updateSelectedWordsHaveUndeleted()
+        }
+    }
+    public private(set) var selectedWordsHaveUndeleted: Bool = false
     public var lastClickedWordID: UUID?
     public var dragSelectionAnchorID: UUID?
     /// 原地改字气泡挂载的锚点词 ID（支持单选改字与多选连续词合并改字）
@@ -115,19 +157,21 @@ public final class EditorStore {
     public private(set) var editingTargetWordIDs: [UUID] = []
     public var editingWordDraft: String = ""
 
-    // MARK: - 撤销 / 重做栈（覆盖软删、合并改字、断句、替换、NG/口癖开关、静音滑块、重转写）
-    private struct UndoSnapshot: Equatable {
+    // MARK: - 撤销 / 重做栈（@ObservationIgnored 避免数组拷贝开销，覆盖全部编辑状态含字幕排版）
+    private struct UndoSnapshot {
         let words: [TranscriptWord]
         let silences: [SilenceGap]
         let silenceSettings: SilenceSettings
         let autoCleanSettings: AutoCleanSettings
+        let subtitleSettings: SubtitleSettings
     }
-    private var undoStack: [UndoSnapshot] = []
-    private var redoStack: [UndoSnapshot] = []
+    @ObservationIgnored private var undoStack: [UndoSnapshot] = []
+    @ObservationIgnored private var redoStack: [UndoSnapshot] = []
     @ObservationIgnored private var pendingGestureSnapshot: UndoSnapshot?
+    @ObservationIgnored private var interactiveSessionDidMutate: Bool = false
 
-    public var canUndo: Bool { !undoStack.isEmpty }
-    public var canRedo: Bool { !redoStack.isEmpty }
+    public private(set) var canUndo: Bool = false
+    public private(set) var canRedo: Bool = false
 
     public var canRetranscribeWithSelectedEngine: Bool {
         guard metadata != nil, !isProcessingMedia, modelState.isReady else { return false }
@@ -137,7 +181,6 @@ public final class EditorStore {
     // MARK: - 播放器与预览跳过状态
     public let player = AVPlayer()
     public var isPlaying: Bool = false
-    public var currentTime: Double = 0
     public var playbackRate: Float = 1.0
     public var skipCutsInPreview: Bool = true
 
@@ -150,6 +193,7 @@ public final class EditorStore {
     public var exportProgress: Double = 0
     public var customExportDirectory: URL? {
         didSet {
+            guard !isInitializing else { return }
             if let path = customExportDirectory?.path {
                 UserDefaults.standard.set(path, forKey: "PaperCut.lastSaveExportDirectory")
             }
@@ -161,28 +205,32 @@ public final class EditorStore {
     public var isImportingToJianying: Bool = false
     public var customJianyingDraftRoot: URL? {
         didSet {
+            guard !isInitializing else { return }
             if let path = customJianyingDraftRoot?.path {
                 UserDefaults.standard.set(path, forKey: "PaperCut.customJianyingDraftRoot")
             } else {
                 UserDefaults.standard.removeObject(forKey: "PaperCut.customJianyingDraftRoot")
             }
+            resolvedJianyingDraftRoot = JianyingDraftExporter.detectDraftRootDirectory(customOverride: customJianyingDraftRoot)
         }
     }
     public var lastJianyingDraft: JianyingDraftArtifacts?
 
-    public var resolvedJianyingDraftRoot: URL? {
-        JianyingDraftExporter.detectDraftRootDirectory(customOverride: customJianyingDraftRoot)
-    }
-
-    // MARK: - 私有任务与观察者
+    // MARK: - 私有任务、请求代数与观察者
     private let injectedTranscriberOverride: (any TranscriberProtocol)?
+    @ObservationIgnored private var isInitializing: Bool = true
+    @ObservationIgnored private var isRestoringSnapshot: Bool = false
     @ObservationIgnored private var timeObserverToken: Any?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var modelStatusTask: Task<Void, Never>?
+    @ObservationIgnored private var modelStatusRequestID: UInt64 = 0
     @ObservationIgnored private var modelDownloadTask: Task<Void, Never>?
     @ObservationIgnored private var activeImportTask: Task<Void, Never>?
+    @ObservationIgnored private var importRequestID: UInt64 = 0
     @ObservationIgnored private var activeExportTask: Task<Void, Never>?
     @ObservationIgnored private var activeJianyingTask: Task<Void, Never>?
     @ObservationIgnored private var autoSaveDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var autoSaveWriteTask: Task<Void, Never>?
     @ObservationIgnored private var isPerformingAutoSkipSeek: Bool = false
 
     public init(transcriberOverride: (any TranscriberProtocol)? = nil) {
@@ -226,17 +274,32 @@ public final class EditorStore {
             self.customProjectsRoot = URL(fileURLWithPath: savedProjRoot, isDirectory: true)
         }
 
+        self.isInitializing = false
+        refreshEnvironmentCaches()
         refreshRecentProjects()
         setupPlayerTimeObserver()
     }
 
+    isolated deinit {
+        teardown()
+    }
+
     public func teardown() {
         autoSaveDebounceTask?.cancel()
-        flushAutoSaveNow()
+        autoSaveDebounceTask = nil
+        flushAutoSaveNow(synchronous: true)
+        autoSaveWriteTask?.cancel()
+        autoSaveWriteTask = nil
+        modelStatusTask?.cancel()
+        modelStatusTask = nil
         modelDownloadTask?.cancel()
+        modelDownloadTask = nil
         activeImportTask?.cancel()
+        activeImportTask = nil
         activeExportTask?.cancel()
+        activeExportTask = nil
         activeJianyingTask?.cancel()
+        activeJianyingTask = nil
         player.pause()
         if let token = timeObserverToken {
             player.removeTimeObserver(token)
@@ -245,6 +308,10 @@ public final class EditorStore {
         if let observer = endObserver {
             NotificationCenter.default.removeObserver(observer)
             endObserver = nil
+        }
+        if let wav = extractedWAVURL {
+            AudioWaveformExtractor.cleanupSessionDirectory(containing: wav)
+            extractedWAVURL = nil
         }
     }
 
@@ -255,9 +322,96 @@ public final class EditorStore {
         return SpeechTranscriberFactory.make(for: selectedEngine)
     }
 
+    /// 刷新路径与模型就绪缓存（集中于初始化、用户改路径、打开设置窗口时调用，避免 body 同步磁盘 I/O）
+    public func refreshEnvironmentCaches() {
+        resolvedProjectsRootDirectory = ProjectPersistenceService.resolveProjectsRootDirectory(customOverride: customProjectsRoot)
+        resolvedExternalModelsDirectory = ExternalModelManager.authorizedModelsRootDirectory()
+        resolvedJianyingDraftRoot = JianyingDraftExporter.detectDraftRootDirectory(customOverride: customJianyingDraftRoot)
+
+        var readiness: [SpeechEngineKind: Bool] = [:]
+        for kind in SpeechEngineKind.allCases {
+            readiness[kind] = !kind.requiresExternalStorage || ExternalModelManager.isEngineReady(kind)
+        }
+        engineReadiness = readiness
+        refreshRecentProjectAvailability()
+    }
+
+    private func refreshRecentProjectAvailability() {
+        let fm = FileManager.default
+        var map: [String: Bool] = [:]
+        map.reserveCapacity(recentProjects.count)
+        for item in recentProjects {
+            map[item.id] = fm.fileExists(atPath: item.mediaPath)
+        }
+        recentProjectMediaAvailable = map
+    }
+
     // MARK: - 派生缓存重算与 O(log N) 播放头同步
 
+    private func rebuildWordIndexMap() {
+        var idxMap: [UUID: Int] = [:]
+        idxMap.reserveCapacity(words.count)
+        for (idx, word) in words.enumerated() {
+            idxMap[word.id] = idx
+        }
+        wordIndexByID = idxMap
+        updateSelectedWordsHaveUndeleted()
+    }
+
+    private func updateSelectedWordsHaveUndeleted() {
+        guard !selectedWordIDs.isEmpty else {
+            if selectedWordsHaveUndeleted { selectedWordsHaveUndeleted = false }
+            return
+        }
+        var found = false
+        for id in selectedWordIDs {
+            if let idx = wordIndexByID[id], idx < words.count, !words[idx].isDeleted {
+                found = true
+                break
+            }
+        }
+        if selectedWordsHaveUndeleted != found {
+            selectedWordsHaveUndeleted = found
+        }
+    }
+
+    private func syncUndoFlags() {
+        let nextUndo = !undoStack.isEmpty
+        let nextRedo = !redoStack.isEmpty
+        if canUndo != nextUndo { canUndo = nextUndo }
+        if canRedo != nextRedo { canRedo = nextRedo }
+    }
+
+    /// 拖拽滑块 / 静音边界期间的轻量热路径：仅重算 cutRanges / keepRanges 与时长统计，免除段落与字幕全量重建
+    private func rebuildSilenceAndCutCachesOnly() {
+        guard let duration = metadata?.duration, duration > 0 else { return }
+        let cuts = TimelineSplicer.computeCutRanges(
+            totalDuration: duration,
+            words: words,
+            silences: silences,
+            wordCutPaddingMs: autoCleanSettings.wordCutPaddingMs
+        )
+        let keeps = TimelineSplicer.computeKeepRanges(
+            totalDuration: duration,
+            cutRanges: cuts,
+            protectedWords: words
+        )
+        let keptDur = TimelineSplicer.totalKeptDuration(keeps)
+        cutRanges = cuts
+        keepRanges = keeps
+        roughCutDuration = keptDur
+        if duration > 0.1 {
+            let ratio = max(0, min(1, 1.0 - (keptDur / duration)))
+            savedPercentage = Int((ratio * 100.0).rounded())
+        } else {
+            savedPercentage = 0
+        }
+        activeCutSilenceCount = silences.reduce(0) { $0 + ($1.isCut ? 1 : 0) }
+    }
+
     private func rebuildTimelineAndSubtitleCaches() {
+        rebuildWordIndexMap()
+
         guard let duration = metadata?.duration, duration > 0 else {
             cutRanges = []
             keepRanges = []
@@ -284,7 +438,11 @@ public final class EditorStore {
             silences: silences,
             wordCutPaddingMs: autoCleanSettings.wordCutPaddingMs
         )
-        let keeps = TimelineSplicer.computeKeepRanges(totalDuration: duration, cutRanges: cuts)
+        let keeps = TimelineSplicer.computeKeepRanges(
+            totalDuration: duration,
+            cutRanges: cuts,
+            protectedWords: words
+        )
         let keptDur = TimelineSplicer.totalKeptDuration(keeps)
 
         cutRanges = cuts
@@ -349,6 +507,7 @@ public final class EditorStore {
 
     public func refreshRecentProjects() {
         recentProjects = ProjectPersistenceService.listRecentProjects(rootDirectory: customProjectsRoot)
+        refreshRecentProjectAvailability()
     }
 
     public func scheduleDebouncedAutoSave() {
@@ -357,11 +516,11 @@ public final class EditorStore {
         autoSaveDebounceTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
-            self?.flushAutoSaveNow()
+            self?.flushAutoSaveNow(synchronous: false)
         }
     }
 
-    public func flushAutoSaveNow() {
+    public func flushAutoSaveNow(synchronous: Bool = false) {
         guard let metadata, let waveform, !isProcessingMedia else { return }
         guard !words.isEmpty || !silences.isEmpty else { return }
         guard let identity = ProjectPersistenceService.mediaIdentity(for: metadata.url) else { return }
@@ -382,31 +541,100 @@ public final class EditorStore {
             lastPlayheadTime: currentTime
         )
 
-        do {
-            try ProjectPersistenceService.saveSnapshot(
-                snapshot,
-                roughCutDuration: roughCutDuration,
-                savedPercentage: savedPercentage,
-                rootDirectory: customProjectsRoot
-            )
-            refreshRecentProjects()
-        } catch {
-            // 后台自动保存静默容错，不打断创作者焦点
+        let cutDur = roughCutDuration
+        let savedPct = savedPercentage
+        let rootOverride = customProjectsRoot
+
+        if synchronous {
+            do {
+                let updatedList = try ProjectPersistenceService.saveSnapshot(
+                    snapshot,
+                    roughCutDuration: cutDur,
+                    savedPercentage: savedPct,
+                    rootDirectory: rootOverride
+                )
+                recentProjects = updatedList
+                refreshRecentProjectAvailability()
+                autoSaveErrorMessage = nil
+            } catch {
+                autoSaveErrorMessage = "自动保存失败：\(error.localizedDescription)"
+            }
+            return
+        }
+
+        autoSaveWriteTask?.cancel()
+        autoSaveWriteTask = Task { [weak self] in
+            do {
+                let updatedList = try await Task.detached(priority: .utility) {
+                    try ProjectPersistenceService.saveSnapshot(
+                        snapshot,
+                        roughCutDuration: cutDur,
+                        savedPercentage: savedPct,
+                        rootDirectory: rootOverride
+                    )
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                self.recentProjects = updatedList
+                self.refreshRecentProjectAvailability()
+                if self.autoSaveErrorMessage != nil {
+                    self.autoSaveErrorMessage = nil
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.autoSaveErrorMessage = "自动保存失败：\(error.localizedDescription)"
+            }
         }
     }
 
     public func openRecentProject(_ summary: SavedProjectSummary) {
+        guard !isProcessingMedia, !isExporting else { return }
         let fm = FileManager.default
         guard fm.fileExists(atPath: summary.mediaPath) else {
+            refreshRecentProjectAvailability()
             presentError(
-                ErrorHumanizer.map(
-                    PaperCutDomainError.savedProjectMediaMissing(path: summary.mediaPath),
-                    context: .mediaImport
+                PaperCutUserError(
+                    title: "原素材文件已移动或外置盘未挂载",
+                    message: "原路径「\(summary.mediaPath)」暂时无法访问。若外置硬盘已拔出请重新连接，或直接重新定位移动后的原视频以保留全部粗剪进度。",
+                    actionKind: .relinkSavedProject(id: summary.id),
+                    technicalDetail: "Missing media path for snapshot id=\(summary.id): \(summary.mediaPath)"
                 )
             )
             return
         }
         importMedia(from: summary.mediaURL, forceRetranscribe: false)
+    }
+
+    /// 重新定位被移动的原素材，并无损迁移原快照的全部粗剪与字幕进度
+    public func relinkSavedProject(id: String) {
+        let panel = NSOpenPanel()
+        panel.title = "重新定位原素材以恢复粗剪进度"
+        panel.prompt = "定位并恢复"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.movie, .video, .mpeg4Movie, .quickTimeMovie, .audio, .wav, .mp3, .mpeg4Audio]
+
+        guard panel.runModal() == .OK, let newURL = panel.url else { return }
+
+        do {
+            try AudioWaveformExtractor.validateMediaFileURL(newURL)
+        } catch {
+            presentError(ErrorHumanizer.map(error, context: .mediaImport))
+            return
+        }
+
+        if let oldSnapshot = ProjectPersistenceService.loadSnapshot(byID: id, rootDirectory: customProjectsRoot) {
+            restoreFromSnapshot(oldSnapshot, mediaURL: newURL)
+            if let newIdentity = ProjectPersistenceService.mediaIdentity(for: newURL),
+               newIdentity.id != id {
+                ProjectPersistenceService.removeProject(id: id, rootDirectory: customProjectsRoot)
+            }
+            flushAutoSaveNow(synchronous: false)
+        } else {
+            importMedia(from: newURL, forceRetranscribe: false)
+        }
     }
 
     public func removeRecentProject(_ summary: SavedProjectSummary) {
@@ -428,7 +656,8 @@ public final class EditorStore {
 
         if panel.runModal() == .OK, let url = panel.url {
             customProjectsRoot = url
-            flushAutoSaveNow()
+            autoSaveErrorMessage = nil
+            flushAutoSaveNow(synchronous: false)
             return url
         }
         return nil
@@ -438,17 +667,46 @@ public final class EditorStore {
 
     public func selectSpeechEngine(_ kind: SpeechEngineKind) {
         clearError()
+        let changed = (selectedEngine != kind)
         selectedEngine = kind
-        if kind.requiresExternalStorage && !ExternalModelManager.isEngineReady(kind) {
+        refreshEnvironmentCaches()
+        if kind.requiresExternalStorage && !(engineReadiness[kind] ?? false) {
             promptAuthorizeAndDownloadExternalModel(kind)
+        } else if changed {
+            requestModelStatusRefresh()
+        }
+    }
+
+    public func requestModelStatusRefresh() {
+        modelStatusTask?.cancel()
+        modelStatusTask = Task { [weak self] in
+            await self?.refreshModelStatus()
         }
     }
 
     public func refreshModelStatus() async {
+        // 下载进行中严禁把进度条冲刷回 .checking
+        if modelDownloadTask != nil {
+            if case .downloading = modelState {
+                refreshEnvironmentCaches()
+                return
+            }
+        }
+
+        modelStatusRequestID &+= 1
+        let requestID = modelStatusRequestID
+        refreshEnvironmentCaches()
         modelState = .checking
+
         let engine = currentTranscriber()
         let state = await engine.checkModelStatus()
+
+        guard requestID == modelStatusRequestID, !Task.isCancelled else { return }
+        if case .downloading = modelState, modelDownloadTask != nil {
+            return
+        }
         modelState = state
+        refreshEnvironmentCaches()
         if case .unavailable(let err) = state {
             presentError(err)
         }
@@ -469,10 +727,12 @@ public final class EditorStore {
         alert.addButton(withTitle: "暂不下载")
 
         guard alert.runModal() == .alertFirstButtonReturn else {
+            requestModelStatusRefresh()
             return
         }
 
         guard let chosenDir = promptChooseExternalModelsDirectory(forDownloading: kind) else {
+            requestModelStatusRefresh()
             return
         }
         startExternalModelDownload(kind: kind, into: chosenDir)
@@ -497,7 +757,10 @@ public final class EditorStore {
 
         if panel.runModal() == .OK, let url = panel.url {
             ExternalModelManager.setAuthorizedModelsRootDirectory(url)
-            Task { await refreshModelStatus() }
+            refreshEnvironmentCaches()
+            if kind == nil {
+                requestModelStatusRefresh()
+            }
             return url
         }
         return nil
@@ -513,6 +776,7 @@ public final class EditorStore {
             return
         }
 
+        modelStatusTask?.cancel()
         modelDownloadTask?.cancel()
         clearError()
         modelState = .downloading(progress: 0.02, statusText: "正在准备下载中文离线语音包…")
@@ -520,6 +784,7 @@ public final class EditorStore {
         let engine = currentTranscriber()
         modelDownloadTask = Task { [weak self] in
             guard let self else { return }
+            defer { self.modelDownloadTask = nil }
             do {
                 try await engine.downloadModel { fraction, desc in
                     Task { @MainActor [weak self] in
@@ -528,12 +793,14 @@ public final class EditorStore {
                 }
                 let updated = await engine.checkModelStatus()
                 self.modelState = updated
+                self.refreshEnvironmentCaches()
                 if updated.isReady, self.metadata != nil, self.words.isEmpty, !self.isProcessingMedia {
                     await self.retranscribeCurrentMediaAsync(recordUndo: false)
                 }
             } catch {
                 if Task.isCancelled {
                     self.modelState = await engine.checkModelStatus()
+                    self.refreshEnvironmentCaches()
                     return
                 }
                 let humanized = ErrorHumanizer.map(error, context: .modelDownload)
@@ -544,6 +811,7 @@ public final class EditorStore {
     }
 
     private func startExternalModelDownload(kind: SpeechEngineKind, into authorizedDir: URL) {
+        modelStatusTask?.cancel()
         modelDownloadTask?.cancel()
         clearError()
         selectedEngine = kind
@@ -551,23 +819,27 @@ public final class EditorStore {
 
         modelDownloadTask = Task { [weak self] in
             guard let self else { return }
+            defer { self.modelDownloadTask = nil }
             do {
                 try await ExternalModelManager.downloadAndInstall(engine: kind, into: authorizedDir) { fraction, desc in
                     Task { @MainActor [weak self] in
                         self?.modelState = .downloading(progress: fraction, statusText: desc)
                     }
                 }
+                self.modelDownloadTask = nil
                 await self.refreshModelStatus()
                 if self.modelState.isReady, self.metadata != nil, self.words.isEmpty, !self.isProcessingMedia {
                     await self.retranscribeCurrentMediaAsync(recordUndo: false)
                 }
             } catch {
+                self.modelDownloadTask = nil
                 if Task.isCancelled {
                     await self.refreshModelStatus()
                     return
                 }
                 let humanized = ErrorHumanizer.map(error, context: .modelDownload)
                 self.modelState = .needsDownload(localeIdentifier: kind.rawValue)
+                self.refreshEnvironmentCaches()
                 self.presentError(humanized)
             }
         }
@@ -576,7 +848,7 @@ public final class EditorStore {
     public func cancelModelDownload() {
         modelDownloadTask?.cancel()
         modelDownloadTask = nil
-        Task { await refreshModelStatus() }
+        requestModelStatusRefresh()
     }
 
     public func performRecoveryAction(_ kind: RecoveryActionKind) {
@@ -594,6 +866,8 @@ public final class EditorStore {
             if promptChooseJianyingDraftRoot() != nil {
                 importDirectlyToJianying()
             }
+        case .relinkSavedProject(let id):
+            relinkSavedProject(id: id)
         case .openLanguageSettings:
             if let url = URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension") {
                 NSWorkspace.shared.open(url)
@@ -676,9 +950,11 @@ public final class EditorStore {
     }
 
     public func cancelMediaImport() {
+        importRequestID &+= 1
         activeImportTask?.cancel()
         activeImportTask = nil
         isProcessingMedia = false
+        pendingImportFilename = nil
         processingProgress = 0
         processingStatusText = ""
         if metadata != nil && words.isEmpty && silences.isEmpty {
@@ -689,23 +965,35 @@ public final class EditorStore {
     public func closeCurrentProjectToHome() {
         guard !isExporting, !isImportingToJianying else { return }
         autoSaveDebounceTask?.cancel()
-        flushAutoSaveNow()
+        flushAutoSaveNow(synchronous: false)
+        importRequestID &+= 1
         activeImportTask?.cancel()
+        activeImportTask = nil
         pausePlayback()
         clearError()
+
+        if let oldWAV = extractedWAVURL {
+            AudioWaveformExtractor.cleanupSessionDirectory(containing: oldWAV)
+        }
+
         metadata = nil
+        pendingImportFilename = nil
         extractedWAVURL = nil
         waveform = nil
         words = []
         silences = []
         selectedWordIDs.removeAll()
+        lastClickedWordID = nil
+        dragSelectionAnchorID = nil
         editingWordID = nil
         editingTargetWordIDs = []
         undoStack.removeAll()
         redoStack.removeAll()
+        syncUndoFlags()
         lastExportArtifacts = nil
         lastJianyingDraft = nil
         transcribedEngineOfCurrentMedia = nil
+        currentTime = 0
         player.replaceCurrentItem(with: nil)
         rebuildTimelineAndSubtitleCaches()
         refreshRecentProjects()
@@ -726,11 +1014,18 @@ public final class EditorStore {
 
         // 切换新素材前先将上一个工程同步刷盘，严防丢进度
         autoSaveDebounceTask?.cancel()
-        flushAutoSaveNow()
+        flushAutoSaveNow(synchronous: true)
 
+        importRequestID &+= 1
+        let myImportID = importRequestID
         activeImportTask?.cancel()
         pausePlayback()
         clearError()
+
+        if let oldWAV = extractedWAVURL {
+            AudioWaveformExtractor.cleanupSessionDirectory(containing: oldWAV)
+            extractedWAVURL = nil
+        }
 
         // 快路径：命中未过期的自动保存工程快照 -> 0 秒秒恢复现场，免抽音轨免重转写
         if !forceRetranscribe,
@@ -742,47 +1037,63 @@ public final class EditorStore {
             return
         }
 
+        // 切入新素材时立即清空旧片画面与元数据，避免旧片与新片进度错位
+        self.metadata = nil
+        self.waveform = nil
+        self.player.replaceCurrentItem(with: nil)
+        self.pendingImportFilename = url.lastPathComponent
+        self.isProcessingMedia = true
+        self.processingProgress = 0.05
+        self.processingStatusText = "正在抽取「\(url.lastPathComponent)」音轨与分贝波形…"
+        self.lastExportArtifacts = nil
+        self.lastJianyingDraft = nil
+        self.selectedWordIDs.removeAll()
+        self.lastClickedWordID = nil
+        self.dragSelectionAnchorID = nil
+        self.editingWordID = nil
+        self.editingTargetWordIDs = []
+        self.undoStack.removeAll()
+        self.redoStack.removeAll()
+        self.syncUndoFlags()
+        self.pendingGestureSnapshot = nil
+        self.interactiveSessionDidMutate = false
+        self.words = []
+        self.silences = []
+        self.transcribedEngineOfCurrentMedia = nil
+        self.currentTime = 0
+        self.rebuildTimelineAndSubtitleCaches()
+
         activeImportTask = Task { [weak self] in
             guard let self else { return }
-            self.isProcessingMedia = true
-            self.processingProgress = 0.05
-            self.processingStatusText = "正在抽取音轨与分析分贝波形…"
-            self.lastExportArtifacts = nil
-            self.lastJianyingDraft = nil
-            self.selectedWordIDs.removeAll()
-            self.lastClickedWordID = nil
-            self.dragSelectionAnchorID = nil
-            self.editingWordID = nil
-            self.editingTargetWordIDs = []
-            self.undoStack.removeAll()
-            self.redoStack.removeAll()
-            self.pendingGestureSnapshot = nil
-            self.words = []
-            self.silences = []
-            self.transcribedEngineOfCurrentMedia = nil
-            self.rebuildTimelineAndSubtitleCaches()
-
             do {
                 let payload = try await AudioWaveformExtractor.extract(from: url)
-                try Task.checkCancellation()
+                guard myImportID == self.importRequestID, !Task.isCancelled else {
+                    AudioWaveformExtractor.cleanupSessionDirectory(containing: payload.mono16kWAVURL)
+                    return
+                }
+
                 self.metadata = payload.metadata
+                self.pendingImportFilename = nil
                 self.extractedWAVURL = payload.mono16kWAVURL
                 self.waveform = payload.waveform
                 self.currentTime = 0
 
+                self.isRestoringSnapshot = true
                 self.subtitleSettings.maxCharsPerLine = SubtitleSettings.recommendedMaxChars(
                     isVertical: payload.metadata.isVertical
                 )
+                self.isRestoringSnapshot = false
 
                 let item = AVPlayerItem(url: url)
                 self.player.replaceCurrentItem(with: item)
                 self.recalculateSilences(recordUndo: false)
 
                 await self.refreshModelStatus()
+                guard myImportID == self.importRequestID, !Task.isCancelled else { return }
 
                 switch self.modelState {
                 case .ready:
-                    await self.runTranscriptionOnCurrentAudio()
+                    await self.runTranscriptionOnCurrentAudio(expectedImportID: myImportID)
                 case .needsDownload:
                     self.isProcessingMedia = false
                     if self.selectedEngine.requiresExternalStorage {
@@ -803,10 +1114,12 @@ public final class EditorStore {
                     self.isProcessingMedia = false
                     self.presentError(err)
                 case .checking:
-                    await self.runTranscriptionOnCurrentAudio()
+                    await self.runTranscriptionOnCurrentAudio(expectedImportID: myImportID)
                 }
             } catch {
+                guard myImportID == self.importRequestID else { return }
                 self.isProcessingMedia = false
+                self.pendingImportFilename = nil
                 if !(error is CancellationError) && !Task.isCancelled {
                     self.presentError(ErrorHumanizer.map(error, context: .mediaImport))
                 }
@@ -815,7 +1128,11 @@ public final class EditorStore {
     }
 
     private func restoreFromSnapshot(_ snapshot: ProjectSnapshot, mediaURL: URL) {
+        isRestoringSnapshot = true
+        defer { isRestoringSnapshot = false }
+
         isProcessingMedia = false
+        pendingImportFilename = nil
         lastExportArtifacts = nil
         lastJianyingDraft = nil
         selectedWordIDs.removeAll()
@@ -825,7 +1142,9 @@ public final class EditorStore {
         editingTargetWordIDs = []
         undoStack.removeAll()
         redoStack.removeAll()
+        syncUndoFlags()
         pendingGestureSnapshot = nil
+        interactiveSessionDidMutate = false
 
         metadata = MediaMetadata(
             url: mediaURL,
@@ -848,22 +1167,27 @@ public final class EditorStore {
         player.replaceCurrentItem(with: item)
         rebuildTimelineAndSubtitleCaches()
         seek(to: snapshot.lastPlayheadTime)
-        flushAutoSaveNow()
+        flushAutoSaveNow(synchronous: false)
     }
 
     /// 用当前选中的引擎对已打开素材重新转写（支持从 0s 快照态按需补抽临时 16kHz WAV，且前态可 ⌘Z 撤销）
     public func retranscribeCurrentMedia() {
         guard metadata != nil, !isProcessingMedia, !isExporting else { return }
+        importRequestID &+= 1
+        let myID = importRequestID
         activeImportTask?.cancel()
         pausePlayback()
         activeImportTask = Task { [weak self] in
-            await self?.retranscribeCurrentMediaAsync(recordUndo: !(self?.words.isEmpty ?? true))
+            await self?.retranscribeCurrentMediaAsync(recordUndo: !(self?.words.isEmpty ?? true), expectedImportID: myID)
         }
     }
 
-    private func retranscribeCurrentMediaAsync(recordUndo: Bool) async {
+    private func retranscribeCurrentMediaAsync(recordUndo: Bool, expectedImportID: UInt64? = nil) async {
         guard let meta = metadata else { return }
+        let targetID = expectedImportID ?? importRequestID
         await refreshModelStatus()
+        guard targetID == importRequestID, !Task.isCancelled else { return }
+
         guard modelState.isReady else {
             if selectedEngine.requiresExternalStorage {
                 promptAuthorizeAndDownloadExternalModel(selectedEngine)
@@ -883,14 +1207,18 @@ public final class EditorStore {
                 processingProgress = 0.04
                 processingStatusText = "正在准备 16kHz 音频流…"
                 let payload = try await AudioWaveformExtractor.extract(from: meta.url)
-                try Task.checkCancellation()
+                guard targetID == importRequestID, !Task.isCancelled else {
+                    AudioWaveformExtractor.cleanupSessionDirectory(containing: payload.mono16kWAVURL)
+                    return
+                }
                 extractedWAVURL = payload.mono16kWAVURL
                 if waveform == nil {
                     waveform = payload.waveform
                 }
             }
-            await runTranscriptionOnCurrentAudio()
+            await runTranscriptionOnCurrentAudio(expectedImportID: targetID)
         } catch {
+            guard targetID == importRequestID else { return }
             isProcessingMedia = false
             if !(error is CancellationError) && !Task.isCancelled {
                 presentError(ErrorHumanizer.map(error, context: .transcription))
@@ -898,8 +1226,9 @@ public final class EditorStore {
         }
     }
 
-    public func runTranscriptionOnCurrentAudio() async {
+    public func runTranscriptionOnCurrentAudio(expectedImportID: UInt64? = nil) async {
         guard let wavURL = extractedWAVURL, let duration = metadata?.duration else { return }
+        let targetID = expectedImportID ?? importRequestID
         clearError()
         isProcessingMedia = true
         processingProgress = 0.08
@@ -911,12 +1240,13 @@ public final class EditorStore {
         do {
             let rawWords = try await engine.transcribe(audioURL: wavURL, totalDuration: duration) { progress in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, targetID == self.importRequestID else { return }
                     self.processingProgress = 0.08 + progress * 0.88
                     let pct = Int((progress * 100).rounded())
                     self.processingStatusText = "正在本地离线转写（\(engineLabel) · \(pct)%）…"
                 }
             }
+            guard targetID == self.importRequestID, !Task.isCancelled else { return }
             // 转写完成后自动跑 NG 重说句 & 口癖识别预标删
             let cleanedWords = FillerAndRetakeDetector.detectAndApply(
                 in: rawWords,
@@ -928,8 +1258,9 @@ public final class EditorStore {
             self.rebuildTimelineAndSubtitleCaches()
             self.isProcessingMedia = false
             self.processingProgress = 1.0
-            self.flushAutoSaveNow()
+            self.flushAutoSaveNow(synchronous: false)
         } catch {
+            guard targetID == self.importRequestID else { return }
             self.isProcessingMedia = false
             if error is CancellationError || Task.isCancelled { return }
             if case PaperCutDomainError.modelNotInstalled = error {
@@ -988,32 +1319,26 @@ public final class EditorStore {
         seek(to: max(0, target.start - 0.55))
     }
 
-    // MARK: - 4. 静音滑块与单点微调（支持连续拖拽首尾单次撤销快照）
+    // MARK: - 4. 静音滑块与单点微调（支持连续拖拽首尾单次撤销快照 + 拖拽期间轻量刷新）
 
     public func beginInteractiveEditUndoSession() {
         if pendingGestureSnapshot == nil {
-            pendingGestureSnapshot = UndoSnapshot(
-                words: words,
-                silences: silences,
-                silenceSettings: silenceSettings,
-                autoCleanSettings: autoCleanSettings
-            )
+            pendingGestureSnapshot = makeUndoSnapshot()
+            interactiveSessionDidMutate = false
         }
     }
 
     public func commitInteractiveEditUndoSession() {
         guard let initial = pendingGestureSnapshot else { return }
         pendingGestureSnapshot = nil
-        let current = UndoSnapshot(
-            words: words,
-            silences: silences,
-            silenceSettings: silenceSettings,
-            autoCleanSettings: autoCleanSettings
-        )
-        if initial != current {
+        let didMutate = interactiveSessionDidMutate
+        interactiveSessionDidMutate = false
+        if didMutate {
             undoStack.append(initial)
             if undoStack.count > 60 { undoStack.removeFirst() }
             redoStack.removeAll()
+            syncUndoFlags()
+            rebuildTimelineAndSubtitleCaches()
             scheduleDebouncedAutoSave()
         }
     }
@@ -1027,18 +1352,27 @@ public final class EditorStore {
     }
 
     public func updateSilenceThreshold(_ db: Double) {
-        silenceSettings.thresholdDB = db
-        recalculateSilences(recordUndo: false)
+        let clamped = min(max(db, -60.0), -10.0)
+        guard abs(silenceSettings.thresholdDB - clamped) > 0.01 else { return }
+        silenceSettings.thresholdDB = clamped
+        interactiveSessionDidMutate = true
+        recalculateSilences(recordUndo: false, lightweight: pendingGestureSnapshot != nil)
     }
 
     public func updateSilenceMinDuration(_ sec: Double) {
-        silenceSettings.minDuration = sec
-        recalculateSilences(recordUndo: false)
+        let clamped = min(max(sec, 0.15), 3.0)
+        guard abs(silenceSettings.minDuration - clamped) > 0.001 else { return }
+        silenceSettings.minDuration = clamped
+        interactiveSessionDidMutate = true
+        recalculateSilences(recordUndo: false, lightweight: pendingGestureSnapshot != nil)
     }
 
     public func updateSilencePadding(_ ms: Double) {
-        silenceSettings.paddingMs = ms
-        recalculateSilences(recordUndo: false)
+        let clamped = min(max(ms, 0.0), 400.0)
+        guard abs(silenceSettings.paddingMs - clamped) > 0.1 else { return }
+        silenceSettings.paddingMs = clamped
+        interactiveSessionDidMutate = true
+        recalculateSilences(recordUndo: false, lightweight: pendingGestureSnapshot != nil)
     }
 
     public func setAllSilencesCut(_ shouldCut: Bool) {
@@ -1077,65 +1411,17 @@ public final class EditorStore {
         }
         if silences[idx] != gap {
             silences[idx] = gap
-            rebuildTimelineAndSubtitleCaches()
-        }
-    }
-
-    /// 口播切气口三档节奏预设（紧凑 / 标准 / 宽松），取代常驻底部三滑块降低认知负担
-    public enum SilenceRhythmPreset: String, CaseIterable, Identifiable, Sendable {
-        case compact
-        case standard
-        case relaxed
-
-        public var id: String { rawValue }
-
-        public var shortLabel: String {
-            switch self {
-            case .compact: return "紧凑"
-            case .standard: return "标准"
-            case .relaxed: return "宽松"
-            }
-        }
-
-        public var detailLabel: String {
-            switch self {
-            case .compact: return "强节奏 · 停顿 ≥0.30s 即切"
-            case .standard: return "推荐平衡 · 停顿 ≥0.45s 切"
-            case .relaxed: return "自然呼吸 · 停顿 ≥0.65s 切"
-            }
-        }
-
-        public var thresholdDB: Double {
-            switch self {
-            case .compact: return -32
-            case .standard: return -35
-            case .relaxed: return -38
-            }
-        }
-
-        public var minDuration: Double {
-            switch self {
-            case .compact: return 0.30
-            case .standard: return 0.45
-            case .relaxed: return 0.65
-            }
-        }
-
-        public var paddingMs: Double {
-            switch self {
-            case .compact: return 55
-            case .standard: return 80
-            case .relaxed: return 110
+            interactiveSessionDidMutate = true
+            if pendingGestureSnapshot != nil {
+                rebuildSilenceAndCutCachesOnly()
+            } else {
+                rebuildTimelineAndSubtitleCaches()
             }
         }
     }
 
     public var activeSilencePreset: SilenceRhythmPreset? {
-        SilenceRhythmPreset.allCases.first { preset in
-            abs(silenceSettings.thresholdDB - preset.thresholdDB) < 0.8
-                && abs(silenceSettings.minDuration - preset.minDuration) < 0.03
-                && abs(silenceSettings.paddingMs - preset.paddingMs) < 6
-        }
+        SilenceRhythmPreset.matching(silenceSettings)
     }
 
     public var currentSilencePresetLabel: String {
@@ -1148,24 +1434,28 @@ public final class EditorStore {
         silenceSettings.thresholdDB = preset.thresholdDB
         silenceSettings.minDuration = preset.minDuration
         silenceSettings.paddingMs = preset.paddingMs
-        recalculateSilences(recordUndo: false)
+        recalculateSilences(recordUndo: false, resetCutStates: true)
+        scheduleDebouncedAutoSave()
     }
 
-    /// 当前选中词中是否至少包含一个未删除词（决定划词浮条主按钮显示「软删」还是「恢复」）
-    public var selectedWordsHaveUndeleted: Bool {
-        guard !selectedWordIDs.isEmpty else { return false }
-        return words.contains { selectedWordIDs.contains($0.id) && !$0.isDeleted }
-    }
-
-    public func recalculateSilences(recordUndo: Bool) {
+    public func recalculateSilences(
+        recordUndo: Bool,
+        resetCutStates: Bool = false,
+        lightweight: Bool = false
+    ) {
         guard let waveform else { return }
         if recordUndo { pushUndoSnapshot() }
         silences = SilenceDetector.detect(
             in: waveform,
             settings: silenceSettings,
-            previousGaps: silences
+            previousGaps: silences,
+            resetCutStates: resetCutStates
         )
-        rebuildTimelineAndSubtitleCaches()
+        if lightweight {
+            rebuildSilenceAndCutCachesOnly()
+        } else {
+            rebuildTimelineAndSubtitleCaches()
+        }
     }
 
     // MARK: - 5. 文本粗剪（点击、拖选、双击/多词合并改字、⌥Return 强制断句、软删、查找替换、撤销重做）
@@ -1174,8 +1464,8 @@ public final class EditorStore {
         seek(to: word.start)
 
         if shiftPressed, let anchorID = lastClickedWordID,
-           let aIdx = words.firstIndex(where: { $0.id == anchorID }),
-           let bIdx = words.firstIndex(where: { $0.id == word.id }) {
+           let aIdx = wordIndexByID[anchorID],
+           let bIdx = wordIndexByID[word.id] {
             let range = min(aIdx, bIdx)...max(aIdx, bIdx)
             selectedWordIDs = Set(words[range].map(\.id))
         } else if commandPressed {
@@ -1195,15 +1485,15 @@ public final class EditorStore {
         dragSelectionAnchorID = anchorWordID
         lastClickedWordID = anchorWordID
         selectedWordIDs = [anchorWordID]
-        if let word = words.first(where: { $0.id == anchorWordID }) {
-            seek(to: word.start)
+        if let idx = wordIndexByID[anchorWordID], idx < words.count {
+            seek(to: words[idx].start)
         }
     }
 
     public func updateDragWordSelection(currentWordID: UUID) {
         guard let anchorID = dragSelectionAnchorID ?? lastClickedWordID,
-              let aIdx = words.firstIndex(where: { $0.id == anchorID }),
-              let bIdx = words.firstIndex(where: { $0.id == currentWordID }) else {
+              let aIdx = wordIndexByID[anchorID],
+              let bIdx = wordIndexByID[currentWordID] else {
             return
         }
         let range = min(aIdx, bIdx)...max(aIdx, bIdx)
@@ -1249,9 +1539,9 @@ public final class EditorStore {
         guard !words.isEmpty else { return }
 
         let currentIdx: Int
-        if let anchor = lastClickedWordID, let idx = words.firstIndex(where: { $0.id == anchor }) {
+        if let anchor = lastClickedWordID, let idx = wordIndexByID[anchor] {
             currentIdx = idx
-        } else if let active = activePlayingWordID, let idx = words.firstIndex(where: { $0.id == active }) {
+        } else if let active = activePlayingWordID, let idx = wordIndexByID[active] {
             currentIdx = idx
         } else {
             currentIdx = step >= 0 ? -1 : words.count
@@ -1272,24 +1562,25 @@ public final class EditorStore {
     public func toggleDeleteSelectedWords() {
         guard !selectedWordIDs.isEmpty else { return }
         pushUndoSnapshot()
-        let selectedWords = words.filter { selectedWordIDs.contains($0.id) }
-        let shouldDelete = selectedWords.contains { !$0.isDeleted }
-        for idx in words.indices where selectedWordIDs.contains(words[idx].id) {
-            words[idx].isDeleted = shouldDelete
-            words[idx].deletionReason = shouldDelete ? .manual : nil
+        let shouldDelete = selectedWordsHaveUndeleted
+        for id in selectedWordIDs {
+            if let idx = wordIndexByID[id], idx < words.count {
+                words[idx].isDeleted = shouldDelete
+                words[idx].deletionReason = shouldDelete ? .manual : nil
+            }
         }
         rebuildTimelineAndSubtitleCaches()
         scheduleDebouncedAutoSave()
     }
 
     public func softDeleteSelectedWords() {
-        guard !selectedWordIDs.isEmpty else { return }
-        let hasActive = words.contains { selectedWordIDs.contains($0.id) && !$0.isDeleted }
-        guard hasActive else { return }
+        guard !selectedWordIDs.isEmpty, selectedWordsHaveUndeleted else { return }
         pushUndoSnapshot()
-        for idx in words.indices where selectedWordIDs.contains(words[idx].id) {
-            words[idx].isDeleted = true
-            words[idx].deletionReason = .manual
+        for id in selectedWordIDs {
+            if let idx = wordIndexByID[id], idx < words.count {
+                words[idx].isDeleted = true
+                words[idx].deletionReason = .manual
+            }
         }
         rebuildTimelineAndSubtitleCaches()
         scheduleDebouncedAutoSave()
@@ -1297,12 +1588,17 @@ public final class EditorStore {
 
     public func restoreSelectedWords() {
         guard !selectedWordIDs.isEmpty else { return }
-        let hasDeleted = words.contains { selectedWordIDs.contains($0.id) && $0.isDeleted }
+        let hasDeleted = selectedWordIDs.contains { id in
+            guard let idx = wordIndexByID[id], idx < words.count else { return false }
+            return words[idx].isDeleted
+        }
         guard hasDeleted else { return }
         pushUndoSnapshot()
-        for idx in words.indices where selectedWordIDs.contains(words[idx].id) {
-            words[idx].isDeleted = false
-            words[idx].deletionReason = nil
+        for id in selectedWordIDs {
+            if let idx = wordIndexByID[id], idx < words.count {
+                words[idx].isDeleted = false
+                words[idx].deletionReason = nil
+            }
         }
         rebuildTimelineAndSubtitleCaches()
         scheduleDebouncedAutoSave()
@@ -1324,7 +1620,12 @@ public final class EditorStore {
     /// 选中 1~N 个词按 Return 或点击「改字/合并改字」：自动按时间顺序拼接草稿并合并首尾时间码
     public func beginEditingSelectedWords() {
         guard !selectedWordIDs.isEmpty else { return }
-        let ordered = words.filter { selectedWordIDs.contains($0.id) }.sorted { $0.start < $1.start }
+        let ordered = selectedWordIDs
+            .compactMap { id -> TranscriptWord? in
+                guard let idx = wordIndexByID[id], idx < words.count else { return nil }
+                return words[idx]
+            }
+            .sorted { $0.start < $1.start }
         guard let anchor = ordered.last else { return }
         editingTargetWordIDs = ordered.map(\.id)
         editingWordID = anchor.id
@@ -1335,7 +1636,7 @@ public final class EditorStore {
         let targets = editingTargetWordIDs.isEmpty
             ? (editingWordID.map { [$0] } ?? [])
             : editingTargetWordIDs
-        let targetIndices = words.indices.filter { targets.contains(words[$0].id) }
+        let targetIndices = targets.compactMap { wordIndexByID[$0] }.sorted()
         guard let firstIdx = targetIndices.first, let lastIdx = targetIndices.last else {
             editingWordID = nil
             editingTargetWordIDs = []
@@ -1357,9 +1658,9 @@ public final class EditorStore {
                 words[firstIdx].deletionReason = nil
             } else {
                 _ = undoStack.popLast()
+                syncUndoFlags()
             }
         } else {
-            // 多词合并改字：首词承接合并后文本与 [first.start, last.end] 完整时间范围，吸收并移除中间碎片词
             let endTime = words[lastIdx].end
             let keepBreak = words[lastIdx].manualLineBreakAfter
             let keepID = words[firstIdx].id
@@ -1387,11 +1688,16 @@ public final class EditorStore {
         if let override = targetWordOverride {
             targetID = override.id
         } else {
-            targetID = words.filter { selectedWordIDs.contains($0.id) }
+            targetID = selectedWordIDs
+                .compactMap { id -> TranscriptWord? in
+                    guard let idx = wordIndexByID[id], idx < words.count else { return nil }
+                    return words[idx]
+                }
                 .max(by: { $0.start < $1.start })?.id
         }
         guard let id = targetID,
-              let idx = words.firstIndex(where: { $0.id == id }) else {
+              let idx = wordIndexByID[id],
+              idx < words.count else {
             return
         }
         pushUndoSnapshot()
@@ -1409,6 +1715,9 @@ public final class EditorStore {
         if outcome.hitCount > 0 {
             pushUndoSnapshot()
             words = outcome.updatedWords
+            selectedWordIDs.removeAll()
+            editingWordID = nil
+            editingTargetWordIDs = []
             rebuildTimelineAndSubtitleCaches()
             scheduleDebouncedAutoSave()
             replaceFeedback = replacement.isEmpty ? "已软删 \(outcome.hitCount) 处" : "已替换 \(outcome.hitCount) 处"
@@ -1419,56 +1728,55 @@ public final class EditorStore {
 
     public func undo() {
         guard let snapshot = undoStack.popLast() else { return }
-        redoStack.append(
-            UndoSnapshot(
-                words: words,
-                silences: silences,
-                silenceSettings: silenceSettings,
-                autoCleanSettings: autoCleanSettings
-            )
-        )
-        words = snapshot.words
-        silences = snapshot.silences
-        silenceSettings = snapshot.silenceSettings
-        autoCleanSettings = snapshot.autoCleanSettings
-        rebuildTimelineAndSubtitleCaches()
-        scheduleDebouncedAutoSave()
+        redoStack.append(makeUndoSnapshot())
+        applyUndoSnapshot(snapshot)
+        syncUndoFlags()
     }
 
     public func redo() {
         guard let snapshot = redoStack.popLast() else { return }
-        undoStack.append(
-            UndoSnapshot(
-                words: words,
-                silences: silences,
-                silenceSettings: silenceSettings,
-                autoCleanSettings: autoCleanSettings
-            )
+        undoStack.append(makeUndoSnapshot())
+        applyUndoSnapshot(snapshot)
+        syncUndoFlags()
+    }
+
+    private func makeUndoSnapshot() -> UndoSnapshot {
+        UndoSnapshot(
+            words: words,
+            silences: silences,
+            silenceSettings: silenceSettings,
+            autoCleanSettings: autoCleanSettings,
+            subtitleSettings: subtitleSettings
         )
+    }
+
+    private func applyUndoSnapshot(_ snapshot: UndoSnapshot) {
+        isRestoringSnapshot = true
         words = snapshot.words
         silences = snapshot.silences
         silenceSettings = snapshot.silenceSettings
         autoCleanSettings = snapshot.autoCleanSettings
+        subtitleSettings = snapshot.subtitleSettings
+        isRestoringSnapshot = false
+
+        selectedWordIDs.removeAll()
+        dragSelectionAnchorID = nil
+        editingWordID = nil
+        editingTargetWordIDs = []
         rebuildTimelineAndSubtitleCaches()
         scheduleDebouncedAutoSave()
     }
 
     private func pushUndoSnapshot() {
-        undoStack.append(
-            UndoSnapshot(
-                words: words,
-                silences: silences,
-                silenceSettings: silenceSettings,
-                autoCleanSettings: autoCleanSettings
-            )
-        )
+        undoStack.append(makeUndoSnapshot())
         if undoStack.count > 60 {
             undoStack.removeFirst()
         }
         redoStack.removeAll()
+        syncUndoFlags()
     }
 
-    // MARK: - 6. 播放控制与 O(log N) 60Hz 无缝跳切预览
+    // MARK: - 6. 播放控制与 O(log N) 60Hz 无缝跳切预览（零 Task 堆分配）
 
     public func togglePlayPause() {
         guard metadata != nil else { return }
@@ -1522,11 +1830,11 @@ public final class EditorStore {
     private func setupPlayerTimeObserver() {
         let interval = CMTime(value: 1, timescale: 60)
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 let sec = cmTime.seconds
                 guard sec.isFinite else { return }
-                self.currentTime = sec
+                self.playhead.update(sec)
                 self.syncPlayheadHighlights(at: sec)
 
                 guard self.isPlaying, self.skipCutsInPreview, !self.isPerformingAutoSkipSeek else { return }
@@ -1539,8 +1847,10 @@ public final class EditorStore {
                         self.isPerformingAutoSkipSeek = true
                         let targetCM = CMTime(seconds: skipTarget, preferredTimescale: 600)
                         self.player.seek(to: targetCM, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                            Task { @MainActor [weak self] in
-                                self?.isPerformingAutoSkipSeek = false
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    self?.isPerformingAutoSkipSeek = false
+                                }
                             }
                         }
                     }
@@ -1552,9 +1862,16 @@ public final class EditorStore {
             forName: .AVPlayerItemDidPlayToEndTime,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.isPlaying = false
+        ) { [weak self] notification in
+            let endedItemID = (notification.object as? AVPlayerItem).map { ObjectIdentifier($0) }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let endedItemID,
+                   let currentItem = self.player.currentItem,
+                   endedItemID != ObjectIdentifier(currentItem) {
+                    return
+                }
+                self.isPlaying = false
             }
         }
     }
@@ -1570,7 +1887,7 @@ public final class EditorStore {
         }
 
         pausePlayback()
-        flushAutoSaveNow()
+        flushAutoSaveNow(synchronous: false)
         clearError()
 
         let draftRootURL: URL
@@ -1596,14 +1913,17 @@ public final class EditorStore {
 
                 let shouldTerminateFirst: Bool
                 let shouldLaunchAfterWrite: Bool
+                let shouldRegisterInRootMeta: Bool
 
                 switch runningState {
                 case .notRunning:
                     shouldTerminateFirst = false
                     shouldLaunchAfterWrite = true
+                    shouldRegisterInRootMeta = true
                 case .idleInTrayOrHome:
                     shouldTerminateFirst = true
                     shouldLaunchAfterWrite = true
+                    shouldRegisterInRootMeta = true
                 case .editingActiveProject(let currentProjectName):
                     switch JianyingAppController.promptActiveEditorConflict(
                         currentProjectName: currentProjectName,
@@ -1612,9 +1932,12 @@ public final class EditorStore {
                     case .restartAndLoadNow:
                         shouldTerminateFirst = true
                         shouldLaunchAfterWrite = true
+                        shouldRegisterInRootMeta = true
                     case .writeOnlyWithoutRestart:
                         shouldTerminateFirst = false
                         shouldLaunchAfterWrite = false
+                        // 剪映正在运行时不修改 root_meta_info.json，避免被剪映内存索引回写覆盖
+                        shouldRegisterInRootMeta = false
                     case .cancel:
                         self.isImportingToJianying = false
                         return
@@ -1622,18 +1945,36 @@ public final class EditorStore {
                 }
 
                 if shouldTerminateFirst {
-                    _ = await JianyingAppController.gracefullyTerminateRunningJianying()
+                    let terminated = await JianyingAppController.gracefullyTerminateRunningJianying()
+                    if !terminated {
+                        self.isImportingToJianying = false
+                        self.presentError(
+                            PaperCutUserError(
+                                title: "剪映专业版尚未完全退出",
+                                message: "为防止剪映内存缓存覆盖草稿索引，本次导入已安全中止。请先手动退出剪映专业版（⌘Q），再点击「一键导入剪映」。",
+                                actionKind: .retryJianyingImport,
+                                technicalDetail: "gracefullyTerminateRunningJianying returned false after timeout"
+                            )
+                        )
+                        return
+                    }
                 }
                 try Task.checkCancellation()
 
-                let draftArtifacts = try JianyingDraftExporter.exportDraft(
-                    sourceURL: metadata.url,
-                    metadata: metadata,
-                    keepRanges: ranges,
-                    cues: cues,
-                    draftRootURL: draftRootURL,
-                    audioCrossfadeMs: fadeMs
-                )
+                let sourceURL = metadata.url
+                let draftArtifacts = try await Task.detached(priority: .userInitiated) {
+                    try JianyingDraftExporter.exportDraft(
+                        sourceURL: sourceURL,
+                        metadata: metadata,
+                        keepRanges: ranges,
+                        cues: cues,
+                        draftRootURL: draftRootURL,
+                        audioCrossfadeMs: fadeMs,
+                        registerInRootMeta: shouldRegisterInRootMeta
+                    )
+                }.value
+                try Task.checkCancellation()
+
                 self.lastJianyingDraft = draftArtifacts
                 self.isImportingToJianying = false
 
@@ -1691,7 +2032,7 @@ public final class EditorStore {
         }
 
         pausePlayback()
-        flushAutoSaveNow()
+        flushAutoSaveNow(synchronous: false)
         clearError()
         isExporting = true
         exportProgress = 0.02

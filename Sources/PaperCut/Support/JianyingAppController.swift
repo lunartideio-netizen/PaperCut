@@ -63,8 +63,9 @@ public enum JianyingAppController {
 
         let pids = Set(runningApps.map(\.processIdentifier))
 
-        // 1. 优先查询剪映本机 Native Bridge（精确区分「停在首页/托盘」与「已打开某草稿」）
+        // 1. 优先查询剪映本机 Native Bridge（校验 bridge.pid 属于当前存活剪映进程，防残留 JSON 误判）
         if let bridge = readNativeBridgeDescriptor(),
+           (bridge.pid == nil || pids.contains(bridge.pid!)),
            let state = await fetchEditorState(bridge: bridge) {
             let activeID = (state.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let openingID = (state.openingProjectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -78,43 +79,8 @@ public enum JianyingAppController {
             return .idleInTrayOrHome
         }
 
-        // 2. 回退：零权限检查屏幕上可见常规窗口尺寸
-        guard let windowInfoList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return .idleInTrayOrHome
-        }
-
-        var maxMainWidth: Double = 0
-        var maxMainHeight: Double = 0
-        var visibleNormalWindows = 0
-
-        for info in windowInfoList {
-            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
-                  pids.contains(ownerPID) else { continue }
-            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
-            guard layer == 0 else { continue }
-
-            if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-               let rect = CGRect(dictionaryRepresentation: boundsDict),
-               rect.width >= 260,
-               rect.height >= 200 {
-                visibleNormalWindows += 1
-                maxMainWidth = max(maxMainWidth, rect.width)
-                maxMainHeight = max(maxMainHeight, rect.height)
-            }
-        }
-
-        if visibleNormalWindows == 0 {
-            return .idleInTrayOrHome
-        }
-
-        if maxMainWidth >= 1160 || maxMainHeight >= 740 {
-            return .editingActiveProject(projectName: nil)
-        }
-
-        return .idleInTrayOrHome
+        // 2. 保守回退：当剪映运行中但 Native Bridge 未明确返回闲置时，不再仅凭可见窗口尺寸猜闲置（防最小化/分屏编辑被误杀）
+        return .editingActiveProject(projectName: nil)
     }
 
     /// 弹窗询问：检测到剪映正在编辑其他工程时如何处理
@@ -178,12 +144,16 @@ public enum JianyingAppController {
 
         guard let draftID, !draftID.isEmpty else { return }
 
-        // 后台轮询等待剪映本地桥接就绪（冷启动通常 1.5~4 秒），就绪后自动直开新草稿进时间轴；不支持时静默停在剪映首页列表第一位
+        // 后台轮询等待剪映本地桥接就绪（冷启动通常 1.5~4 秒），支持响应任务取消
         let targetPID = launchedApp.processIdentifier
         let deadline = Date().addingTimeInterval(9.0)
-        while Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(280))
-            guard let bridge = readNativeBridgeDescriptor() else { continue }
+        while !Task.isCancelled && Date() < deadline {
+            do {
+                try await Task.sleep(for: .milliseconds(280))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let bridge = readNativeBridgeDescriptor() else { continue }
             if let bridgePID = bridge.pid, targetPID > 0, bridgePID != targetPID {
                 continue
             }

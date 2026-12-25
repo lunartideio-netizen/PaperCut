@@ -109,7 +109,8 @@ public enum JianyingDraftExporter {
         keepRanges: [TimeIntervalRange],
         cues: [SubtitleCue],
         draftRootURL: URL,
-        audioCrossfadeMs: Double = 15.0
+        audioCrossfadeMs: Double = 15.0,
+        registerInRootMeta: Bool = true
     ) throws -> JianyingDraftArtifacts {
         let validRanges = keepRanges
             .map { $0.clamped(to: metadata.duration) }
@@ -150,7 +151,9 @@ public enum JianyingDraftExporter {
                 canvasWidth = 1920
                 canvasHeight = 1080
             }
-            let fpsValue = metadata.frameRate > 1.0 ? (metadata.frameRate * 100).rounded() / 100.0 : 30.0
+            let fpsValue = (metadata.frameRate.isFinite && metadata.frameRate > 1.0 && metadata.frameRate <= 240.0)
+                ? (metadata.frameRate * 100).rounded() / 100.0
+                : 30.0
 
             // 构建主媒体素材与切片片段（严格无间隙紧贴、严格不越界，并挂载 15ms 微型音频淡化防硬切爆音）
             let mediaMaterialID = hexUUID()
@@ -160,11 +163,16 @@ public enum JianyingDraftExporter {
             var mainSegments: [[String: Any]] = []
             var timelineCursorUs: Int64 = 0
 
-            for range in validRanges {
+            let normalizedRanges: [(startUs: Int64, durationUs: Int64)] = validRanges.compactMap { range in
                 let srcStartUs = min(totalSourceUs - 20_000, max(0, toMicroseconds(range.start)))
                 let srcEndUs = min(totalSourceUs, max(srcStartUs + 20_000, toMicroseconds(range.end)))
                 let segDurationUs = srcEndUs - srcStartUs
-                guard segDurationUs >= 20_000 else { continue }
+                return segDurationUs >= 20_000 ? (srcStartUs, segDurationUs) : nil
+            }
+
+            for (segIdx, item) in normalizedRanges.enumerated() {
+                let srcStartUs = item.startUs
+                let segDurationUs = item.durationUs
 
                 let speedID = hexUUID()
                 speedMaterials.append([
@@ -177,26 +185,23 @@ public enum JianyingDraftExporter {
 
                 var extraRefs: [String] = [speedID]
                 if fadeUs >= 5_000, segDurationUs >= max(120_000, fadeUs * 4) {
-                    let fadeID = hexUUID()
-                    audioFadeMaterials.append([
-                        "fade_in_duration": fadeUs,
-                        "fade_out_duration": fadeUs,
-                        "fade_type": 0,
-                        "id": fadeID,
-                        "type": "audio_fade"
-                    ])
-                    extraRefs.append(fadeID)
+                    let fadeInUs: Int64 = segIdx > 0 ? fadeUs : 0
+                    let fadeOutUs: Int64 = (segIdx + 1 < normalizedRanges.count) ? fadeUs : 0
+                    if fadeInUs > 0 || fadeOutUs > 0 {
+                        let fadeID = hexUUID()
+                        audioFadeMaterials.append([
+                            "fade_in_duration": fadeInUs,
+                            "fade_out_duration": fadeOutUs,
+                            "fade_type": 0,
+                            "id": fadeID,
+                            "type": "audio_fade"
+                        ])
+                        extraRefs.append(fadeID)
+                    }
                 }
 
                 var segment: [String: Any] = [
                     "common_keyframes": [Any](),
-                    "enable_adjust": true,
-                    "enable_color_correct_adjust": false,
-                    "enable_color_curves": true,
-                    "enable_color_match_adjust": false,
-                    "enable_color_wheels": true,
-                    "enable_lut": true,
-                    "enable_smart_color_adjust": false,
                     "extra_material_refs": extraRefs,
                     "id": hexUUID(),
                     "is_tone_modify": false,
@@ -221,6 +226,13 @@ public enum JianyingDraftExporter {
                 ]
 
                 if metadata.hasVideoTrack {
+                    segment["enable_adjust"] = true
+                    segment["enable_color_correct_adjust"] = false
+                    segment["enable_color_curves"] = true
+                    segment["enable_color_match_adjust"] = false
+                    segment["enable_color_wheels"] = true
+                    segment["enable_lut"] = true
+                    segment["enable_smart_color_adjust"] = false
                     segment["clip"] = makeClipSettings(transformX: 0.0, transformY: 0.0)
                     segment["hdr_settings"] = ["intensity": 1.0, "mode": 1, "nits": 1000]
                     segment["uniform_scale"] = ["on": true, "value": 1.0]
@@ -357,7 +369,7 @@ public enum JianyingDraftExporter {
                     "name": effectiveMediaURL.lastPathComponent,
                     "path": effectiveMediaURL.path,
                     "source_platform": 0,
-                    "type": "extract_music",
+                    "type": "music",
                     "wave_points": [Any]()
                 ])
             }
@@ -428,16 +440,18 @@ public enum JianyingDraftExporter {
             try contentData.write(to: draftContentURL, options: .atomic)
             try metaData.write(to: draftMetaURL, options: .atomic)
 
-            // 同步更新草稿库根目录下的 root_meta_info.json，使剪映启动即刻在首位展示该草稿
-            try registerDraftInRootMetaInfo(
-                draftRootURL: draftRootURL,
-                draftFolderURL: draftFolderURL,
-                draftInfoURL: draftInfoURL,
-                draftID: draftID,
-                draftName: draftName,
-                durationUs: timelineCursorUs,
-                nowMicroseconds: nowMicroseconds
-            )
+            // 仅当剪映未运行（或允许注册主索引）时才更新 root_meta_info.json，防止与剪映内存缓存冲突
+            if registerInRootMeta {
+                try registerDraftInRootMetaInfo(
+                    draftRootURL: draftRootURL,
+                    draftFolderURL: draftFolderURL,
+                    draftInfoURL: draftInfoURL,
+                    draftID: draftID,
+                    draftName: draftName,
+                    durationUs: timelineCursorUs,
+                    nowMicroseconds: nowMicroseconds
+                )
+            }
 
             return JianyingDraftArtifacts(
                 draftID: draftID,
@@ -819,6 +833,7 @@ public enum JianyingDraftExporter {
         durationUs: Int64,
         nowMicroseconds: Int64
     ) throws {
+        let fm = FileManager.default
         let rootMetaURL = draftRootURL.appendingPathComponent("root_meta_info.json")
         var rootDict: [String: Any] = [
             "all_draft_store": [Any](),
@@ -826,9 +841,24 @@ public enum JianyingDraftExporter {
             "root_path": draftRootURL.path
         ]
 
-        if FileManager.default.fileExists(atPath: rootMetaURL.path),
-           let existingData = try? Data(contentsOf: rootMetaURL),
-           let parsed = (try? JSONSerialization.jsonObject(with: existingData)) as? [String: Any] {
+        if fm.fileExists(atPath: rootMetaURL.path) {
+            let existingData: Data
+            do {
+                existingData = try Data(contentsOf: rootMetaURL)
+            } catch {
+                throw PaperCutDomainError.jianyingImportFailed(
+                    reason: "无法读取剪映主索引 root_meta_info.json（可能正被剪映占用），已中止写入以保护原有草稿：\(error.localizedDescription)"
+                )
+            }
+            guard let parsed = (try? JSONSerialization.jsonObject(with: existingData)) as? [String: Any],
+                  parsed["all_draft_store"] is [[String: Any]] else {
+                throw PaperCutDomainError.jianyingImportFailed(
+                    reason: "剪映主索引 root_meta_info.json 解析异常或格式不完整，已拒绝覆写以保护你原有的全部剪映草稿。"
+                )
+            }
+            // 覆写前保留安全备份，杜绝极端断电/锁冲突引发草稿列表丢失
+            let backupURL = draftRootURL.appendingPathComponent("root_meta_info.papercut.bak")
+            try? existingData.write(to: backupURL, options: .atomic)
             rootDict = parsed
         }
 

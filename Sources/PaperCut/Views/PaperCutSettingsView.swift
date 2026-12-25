@@ -5,12 +5,15 @@ import SwiftUI
 /// 独立 macOS 偏好设置窗口（⌘,）：统一收拢语音模型、外置目录、剪映草稿库与口癖词库等低频配置
 public struct PaperCutSettingsView: View {
     @Bindable var store: EditorStore
+    private let onBringMainWindowFront: (() -> Void)?
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var fillerWordsDraft: String = ""
     @State private var fillerSavedHint: Bool = false
+    @State private var fillerHintTask: Task<Void, Never>?
 
-    public init(store: EditorStore) {
+    public init(store: EditorStore, onBringMainWindowFront: (() -> Void)? = nil) {
         self.store = store
+        self.onBringMainWindowFront = onBringMainWindowFront
     }
 
     private var palette: PaperCutPalette {
@@ -29,9 +32,19 @@ public struct PaperCutSettingsView: View {
         .frame(width: 600, height: 500)
         .background(palette.surfaceCard)
         .preferredColorScheme(store.appearanceMode.preferredColorScheme)
-        .onAppear {
+        .task {
             fillerWordsDraft = store.autoCleanSettings.fillerWords.joined(separator: "，")
-            Task { await store.refreshModelStatus() }
+            await store.refreshModelStatus()
+        }
+        .onChange(of: store.autoCleanSettings.fillerWords) { _, newWords in
+            let joined = newWords.joined(separator: "，")
+            if joined != fillerWordsDraft {
+                fillerWordsDraft = joined
+            }
+        }
+        .onDisappear {
+            fillerHintTask?.cancel()
+            fillerHintTask = nil
         }
     }
 
@@ -46,22 +59,33 @@ public struct PaperCutSettingsView: View {
 
                 Spacer()
 
-                if store.metadata != nil && !store.isProcessingMedia {
-                    Button {
-                        store.retranscribeCurrentMedia()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text("用当前模型重转写 (⇧⌘R)")
+                if store.metadata != nil {
+                    if store.isProcessingMedia {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("正在转写 \(Int((store.processingProgress * 100).rounded()))%")
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(palette.accentText)
                         }
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 6))
+                    } else {
+                        Button {
+                            store.retranscribeCurrentMedia()
+                            onBringMainWindowFront?()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text("用当前模型重转写 (⇧⌘R)")
+                            }
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.accentText)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isExporting)
                     }
-                    .buttonStyle(.plain)
                 }
             }
 
@@ -80,7 +104,7 @@ public struct PaperCutSettingsView: View {
                         Spacer()
                         Text("\(Int((progress * 100).rounded()))%")
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(palette.accent)
+                            .foregroundStyle(palette.accentText)
                         Button("取消") {
                             store.cancelModelDownload()
                         }
@@ -112,7 +136,7 @@ public struct PaperCutSettingsView: View {
 
     private func engineCard(_ kind: SpeechEngineKind) -> some View {
         let isSelected = (store.selectedEngine == kind)
-        let isReady = !kind.requiresExternalStorage || ExternalModelManager.isEngineReady(kind)
+        let isReady = store.engineReadiness[kind] ?? !kind.requiresExternalStorage
 
         return Button {
             store.selectSpeechEngine(kind)
@@ -127,7 +151,7 @@ public struct PaperCutSettingsView: View {
                     if isSelected {
                         Image(systemName: "checkmark")
                             .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(palette.accent)
+                            .foregroundStyle(palette.accentText)
                     }
                 }
 
@@ -138,11 +162,11 @@ public struct PaperCutSettingsView: View {
 
                 HStack(spacing: 4) {
                     Circle()
-                        .fill(isReady ? Color(hex: 0x3D7A47) : palette.accent)
+                        .fill(isReady ? palette.success : palette.accentText)
                         .frame(width: 5.5, height: 5.5)
                     Text(kind.requiresExternalStorage ? (isReady ? "已就绪 (外置盘)" : "需授权下载") : "系统内置")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(isReady ? Color(hex: 0x3D7A47) : palette.accent)
+                        .foregroundStyle(isReady ? palette.success : palette.accentText)
                 }
                 .padding(.top, 2)
             }
@@ -154,10 +178,11 @@ public struct PaperCutSettingsView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 9)
-                    .stroke(isSelected ? palette.accent : palette.hairline, lineWidth: isSelected ? 1.3 : 1)
+                    .stroke(isSelected ? palette.accent : palette.controlBorder, lineWidth: isSelected ? 1.3 : 1)
             )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("\(kind.toolbarShortName)，\(engineSubtitle(kind))，\(isReady ? "已就绪" : "需授权下载")")
     }
 
     private func engineSubtitle(_ kind: SpeechEngineKind) -> String {
@@ -225,7 +250,7 @@ public struct PaperCutSettingsView: View {
                     if let badge = statusBadge {
                         Text("· \(badge)")
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(statusConnected ? Color(hex: 0x3D7A47) : palette.accent)
+                            .foregroundStyle(statusConnected ? palette.success : palette.accentText)
                     }
                 }
                 Text(path)
@@ -241,6 +266,7 @@ public struct PaperCutSettingsView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.controlBorder, lineWidth: 0.8))
                 .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
@@ -262,7 +288,7 @@ public struct PaperCutSettingsView: View {
                 if fillerSavedHint {
                     Text("已生效")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color(hex: 0x3D7A47))
+                        .foregroundStyle(palette.success)
                 }
 
                 Button("恢复默认") {
@@ -275,14 +301,14 @@ public struct PaperCutSettingsView: View {
             }
 
             HStack(spacing: 8) {
-                TextField("呃，啊，嗯，额，那个，就是说", text: $fillerWordsDraft)
+                TextField("呃，啊，嗯，那个，就是说", text: $fillerWordsDraft)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .foregroundStyle(palette.inkPrimary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
                     .background(palette.canvasBg, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.hairline, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.controlBorder, lineWidth: 1))
                     .onSubmit {
                         applyFillerDraft()
                     }
@@ -298,7 +324,10 @@ public struct PaperCutSettingsView: View {
     private func applyFillerDraft() {
         store.updateCustomFillerWords(from: fillerWordsDraft)
         fillerSavedHint = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+        fillerHintTask?.cancel()
+        fillerHintTask = Task {
+            try? await Task.sleep(for: .milliseconds(1600))
+            guard !Task.isCancelled else { return }
             fillerSavedHint = false
         }
     }

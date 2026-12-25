@@ -1,16 +1,83 @@
 import PaperCutCore
 import SwiftUI
 
-/// 方案 C 可折叠底部通栏波形与切点精修时间轴（无抖动全局坐标拖拽 + 单次撤销快照 + 缩放自动跟随播放头）
+/// 60Hz 独立播放头指针叠层：彻底解耦通栏静态波形 Canvas 与高频指针移动
+private struct WaveformPlayheadOverlay: View {
+    let playhead: PlayheadClock
+    let duration: Double
+    let canvasWidth: CGFloat
+    let canvasHeight: CGFloat
+    let accentColor: Color
+
+    var body: some View {
+        let ratio = duration > 0 ? min(max(0, playhead.currentTime / duration), 1) : 0
+        let playX = min(max(1, CGFloat(ratio) * canvasWidth), max(1, canvasWidth - 1))
+
+        ZStack(alignment: .topLeading) {
+            Rectangle()
+                .fill(accentColor)
+                .frame(width: 2, height: canvasHeight)
+                .offset(x: playX - 1)
+
+            PlayheadTriangleCap()
+                .fill(accentColor)
+                .frame(width: 10, height: 7)
+                .offset(x: playX - 5, y: 0)
+        }
+        .frame(width: canvasWidth, height: canvasHeight, alignment: .topLeading)
+        .allowsHitTesting(false)
+    }
+}
+
+private struct PlayheadTriangleCap: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// 3Hz 独立播放滚动跟随器：仅订阅 playhead.scrollBucket3Hz，零干扰父视图 body
+private struct WaveformScrollFollower: View {
+    let playhead: PlayheadClock
+    let isPlaying: Bool
+    let followPlayhead: Bool
+    let waveformZoom: Double
+    let duration: Double
+    let anchorBucketCount: Int
+    let reduceMotion: Bool
+    let scrollProxy: ScrollViewProxy
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: playhead.scrollBucket3Hz) { _, _ in
+                guard followPlayhead, isPlaying, waveformZoom > 1.05, duration > 0 else { return }
+                let progress = min(max(0, playhead.currentTime / duration), 0.999)
+                let targetBucket = Int(progress * Double(anchorBucketCount))
+                withAnimation(reduceMotion ? nil : .linear(duration: 0.25)) {
+                    scrollProxy.scrollTo(targetBucket, anchor: .center)
+                }
+            }
+    }
+}
+
+/// 方案 C 可折叠底部通栏波形与切点精修时间轴（静态波形与 60Hz 指针分层 + Metal 安全画布宽上限 + 无抖动拖拽）
 public struct WaveformTimelineView: View {
     @Bindable var store: EditorStore
     let palette: PaperCutPalette
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var followPlayhead: Bool = true
     @State private var isDraggingSilenceEdge: Bool = false
 
     private static let canvasSpaceName = "PaperCutWaveformCanvasSpace"
     private static let anchorBucketCount = 120
+    /// 限制在 7800pt 以内，确保 2x Retina 下始终严格低于 Metal 16,384px 单纹理上限
+    private static let maxSafeCanvasWidth: CGFloat = 7800
 
     public init(store: EditorStore, palette: PaperCutPalette) {
         self.store = store
@@ -23,7 +90,7 @@ public struct WaveformTimelineView: View {
 
             GeometryReader { viewport in
                 let baseWidth = max(300, viewport.size.width)
-                let canvasWidth = baseWidth * CGFloat(store.waveformZoom)
+                let canvasWidth = min(baseWidth * CGFloat(store.waveformZoom), Self.maxSafeCanvasWidth)
                 let duration = max(0.1, store.metadata?.duration ?? 1.0)
 
                 ScrollViewReader { proxy in
@@ -38,9 +105,9 @@ public struct WaveformTimelineView: View {
                                 }
                             }
 
-                            // 1. 高性能 Canvas：时间刻度 + 音频波形 + 切除色块 + 播放头
+                            // 1. 静态高性能 Canvas：时间刻度 + 音频波形 + 已合并 cutRanges 切除色块（播放期零重绘）
                             Canvas { context, size in
-                                drawTimelineCanvas(context: &context, size: size, duration: duration)
+                                drawStaticTimelineCanvas(context: &context, size: size, duration: duration)
                             }
                             .frame(width: canvasWidth, height: viewport.size.height)
                             .contentShape(Rectangle())
@@ -62,22 +129,35 @@ public struct WaveformTimelineView: View {
                                     totalDuration: duration
                                 )
                             }
+
+                            // 3. 独立 60Hz 播放头指针叠层
+                            WaveformPlayheadOverlay(
+                                playhead: store.playhead,
+                                duration: duration,
+                                canvasWidth: canvasWidth,
+                                canvasHeight: viewport.size.height,
+                                accentColor: palette.accent
+                            )
                         }
                         .frame(width: canvasWidth, height: viewport.size.height)
                         .coordinateSpace(name: Self.canvasSpaceName)
                     }
-                    .onChange(of: Int(store.currentTime * 3)) { _, _ in
-                        guard followPlayhead, store.isPlaying, store.waveformZoom > 1.05, duration > 0 else { return }
-                        let progress = min(max(0, store.currentTime / duration), 0.999)
-                        let targetBucket = Int(progress * Double(Self.anchorBucketCount))
-                        withAnimation(.linear(duration: 0.25)) {
-                            proxy.scrollTo(targetBucket, anchor: .center)
-                        }
-                    }
+                    .background(
+                        WaveformScrollFollower(
+                            playhead: store.playhead,
+                            isPlaying: store.isPlaying,
+                            followPlayhead: followPlayhead,
+                            waveformZoom: store.waveformZoom,
+                            duration: duration,
+                            anchorBucketCount: Self.anchorBucketCount,
+                            reduceMotion: reduceMotion,
+                            scrollProxy: proxy
+                        )
+                    )
                 }
             }
         }
-        .frame(height: 204)
+        .frame(height: 188)
         .background(palette.surfaceElevated)
     }
 
@@ -111,10 +191,11 @@ public struct WaveformTimelineView: View {
                 Image(systemName: "minus.magnifyingglass")
                     .font(.system(size: 11))
                     .foregroundStyle(palette.inkSecondary)
-                Slider(value: $store.waveformZoom, in: 1.0...10.0)
+                Slider(value: $store.waveformZoom, in: 1.0...6.0)
                     .tint(palette.accent)
                     .frame(width: 92)
                     .controlSize(.small)
+                    .accessibilityLabel("波形缩放倍数")
                 Image(systemName: "plus.magnifyingglass")
                     .font(.system(size: 11))
                     .foregroundStyle(palette.inkSecondary)
@@ -126,7 +207,7 @@ public struct WaveformTimelineView: View {
             .fixedSize()
 
             Button {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                     store.isWaveformDrawerExpanded = false
                 }
             } label: {
@@ -140,9 +221,11 @@ public struct WaveformTimelineView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(palette.canvasBg, in: RoundedRectangle(cornerRadius: 5))
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(palette.controlBorder, lineWidth: 0.6))
             }
             .buttonStyle(.plain)
             .fixedSize()
+            .accessibilityLabel("收起底部波形轴")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 7)
@@ -151,9 +234,9 @@ public struct WaveformTimelineView: View {
         }
     }
 
-    // MARK: - Canvas 绘制核心
+    // MARK: - 静态 Canvas 绘制核心（零读取 playhead.currentTime，播放期间完全不触发重绘）
 
-    private func drawTimelineCanvas(
+    private func drawStaticTimelineCanvas(
         context: inout GraphicsContext,
         size: CGSize,
         duration: Double
@@ -168,12 +251,12 @@ public struct WaveformTimelineView: View {
             with: .color(palette.canvasBg)
         )
 
-        // 1. 绘制软删文字切块
-        for word in store.words where word.isDeleted {
-            let x1 = CGFloat(word.start / duration) * size.width
-            let x2 = CGFloat(word.end / duration) * size.width
+        // 1. 直接绘制已归并的切除区间 cutRanges（O(C) 替代扫描全部 words）
+        for cut in store.cutRanges {
+            let x1 = CGFloat(cut.start / duration) * size.width
+            let x2 = CGFloat(cut.end / duration) * size.width
             let rect = CGRect(x: x1, y: trackTop, width: max(2, x2 - x1), height: trackHeight)
-            context.fill(Path(rect), with: .color(palette.accent.opacity(0.18)))
+            context.fill(Path(rect), with: .color(palette.accent.opacity(0.16)))
         }
 
         // 2. 绘制音频波形包络
@@ -209,18 +292,6 @@ public struct WaveformTimelineView: View {
             Path(CGRect(x: 0, y: rulerH - 1, width: size.width, height: 1)),
             with: .color(palette.hairline)
         )
-
-        // 4. 播放头红枫橘指针
-        let playX = min(max(1, CGFloat(store.currentTime / duration) * size.width), size.width - 1)
-        let needleRect = CGRect(x: playX - 1, y: 0, width: 2, height: size.height)
-        context.fill(Path(needleRect), with: .color(palette.accent))
-
-        var cap = Path()
-        cap.move(to: CGPoint(x: playX - 5, y: 0))
-        cap.addLine(to: CGPoint(x: playX + 5, y: 0))
-        cap.addLine(to: CGPoint(x: playX, y: 7))
-        cap.closeSubpath()
-        context.fill(cap, with: .color(palette.accent))
     }
 
     // MARK: - 静音段可视化遮罩与无抖动左右缓冲拖拽手柄
@@ -240,12 +311,12 @@ public struct WaveformTimelineView: View {
 
         ZStack(alignment: .leading) {
             Rectangle()
-                .fill(gap.isCut ? palette.accent.opacity(0.24) : palette.inkMuted.opacity(0.10))
+                .fill(gap.isCut ? palette.accent.opacity(0.22) : palette.inkMuted.opacity(0.10))
                 .overlay(alignment: .top) {
                     if width > 38 {
                         Text(gap.isCut ? "切 \(String(format: "%.1fs", gap.cutDuration))" : "留")
                             .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(gap.isCut ? palette.accent : palette.inkSecondary)
+                            .foregroundStyle(gap.isCut ? palette.accentText : palette.inkSecondary)
                             .padding(.top, 4)
                     }
                 }
@@ -253,7 +324,6 @@ public struct WaveformTimelineView: View {
                     store.toggleSilenceGap(id: gap.id)
                 }
 
-            // 左边缘缓冲微调手柄（绑定静止画布坐标系，绝对零抖动 + 单次撤销快照）
             if gap.isCut && width >= 10 {
                 Rectangle()
                     .fill(palette.accent)
@@ -277,7 +347,6 @@ public struct WaveformTimelineView: View {
                     )
             }
 
-            // 右边缘缓冲微调手柄
             if gap.isCut && width >= 10 {
                 Rectangle()
                     .fill(palette.accent)

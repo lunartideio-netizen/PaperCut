@@ -5,6 +5,8 @@ MODE="${1:-run}"
 APP_NAME="PaperCut"
 BUNDLE_ID="local.papercut.macos"
 MIN_SYSTEM_VERSION="26.0"
+APP_VERSION="2.0.0"
+APP_BUILD="2"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -16,6 +18,7 @@ APP_MACOS="$APP_CONTENTS/MacOS"
 APP_RESOURCES="$APP_CONTENTS/Resources"
 APP_BINARY="$APP_MACOS/$APP_NAME"
 INFO_PLIST="$APP_CONTENTS/Info.plist"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 if [[ "$MODE" == "--test" || "$MODE" == "test" ]]; then
   CLT_FW="/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
@@ -31,16 +34,17 @@ if [[ "$MODE" == "--test" || "$MODE" == "test" ]]; then
   fi
 fi
 
-if [[ "$MODE" != "--build-only" && "$MODE" != "build" ]]; then
-  pkill -x "$APP_NAME" >/dev/null 2>&1 || true
-fi
-
+# 1. 先编译再关旧进程，避免编译失败时白白杀死运行中的 App
 if [[ "$MODE" == "--install" || "$MODE" == "install" || "$MODE" == "--release" || "$MODE" == "release" ]]; then
   swift build -c release --product "$APP_NAME"
   BUILD_BINARY="$(swift build -c release --show-bin-path)/$APP_NAME"
 else
   swift build --product "$APP_NAME"
   BUILD_BINARY="$(swift build --show-bin-path)/$APP_NAME"
+fi
+
+if [[ "$MODE" != "--build-only" && "$MODE" != "build" && "$MODE" != "--release" && "$MODE" != "release" ]]; then
+  pkill -x "$APP_NAME" >/dev/null 2>&1 || true
 fi
 
 rm -rf "$APP_BUNDLE"
@@ -82,9 +86,9 @@ cat >"$INFO_PLIST" <<PLIST
   <key>CFBundleIconName</key>
   <string>AppIcon</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>$APP_VERSION</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>$APP_BUILD</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>
@@ -110,14 +114,77 @@ cat >"$INFO_PLIST" <<PLIST
       <array>
         <string>public.movie</string>
         <string>public.audio</string>
+        <string>org.matroska.mkv</string>
+        <string>com.adobe.flash.video</string>
+        <string>org.webmproject.webm</string>
       </array>
+    </dict>
+  </array>
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>org.matroska.mkv</string>
+      <key>UTTypeDescription</key>
+      <string>Matroska Video</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.movie</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>mkv</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>com.adobe.flash.video</string>
+      <key>UTTypeDescription</key>
+      <string>Flash Video</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.movie</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>flv</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>org.webmproject.webm</string>
+      <key>UTTypeDescription</key>
+      <string>WebM Video</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.movie</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>webm</string>
+        </array>
+      </dict>
     </dict>
   </array>
 </dict>
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+sign_and_verify() {
+  local target_bundle="$1"
+  codesign --force --sign - "$target_bundle"
+  codesign --verify --strict "$target_bundle"
+}
+
+sign_and_verify "$APP_BUNDLE"
 
 open_app() {
   /usr/bin/open -n "$APP_BUNDLE"
@@ -127,8 +194,8 @@ case "$MODE" in
   run)
     open_app
     ;;
-  --build-only|build)
-    echo "Built bundle: $APP_BUNDLE"
+  --build-only|build|--release|release)
+    echo "Built & verified bundle: $APP_BUNDLE"
     ;;
   --debug|debug)
     lldb -- "$APP_BINARY"
@@ -146,8 +213,9 @@ case "$MODE" in
       DEST_APP="/Volumes/Apps/$APP_NAME.app"
       rm -rf "$DEST_APP"
       cp -R "$APP_BUNDLE" "$DEST_APP"
-      codesign --force --deep --sign - "$DEST_APP" >/dev/null 2>&1 || true
+      sign_and_verify "$DEST_APP"
       ln -sfn "$DEST_APP" "/Applications/$APP_NAME.app"
+      [[ -x "$LSREGISTER" ]] && "$LSREGISTER" -f "$DEST_APP" >/dev/null 2>&1 || true
       rm -rf "$DIST_DIR"
       echo "Installed Release app to $DEST_APP and symlinked /Applications/$APP_NAME.app"
       /usr/bin/open "/Applications/$APP_NAME.app"
@@ -155,7 +223,8 @@ case "$MODE" in
       DEST_APP="/Applications/$APP_NAME.app"
       rm -rf "$DEST_APP"
       cp -R "$APP_BUNDLE" "$DEST_APP"
-      codesign --force --deep --sign - "$DEST_APP" >/dev/null 2>&1 || true
+      sign_and_verify "$DEST_APP"
+      [[ -x "$LSREGISTER" ]] && "$LSREGISTER" -f "$DEST_APP" >/dev/null 2>&1 || true
       rm -rf "$DIST_DIR"
       echo "Installed Release app to $DEST_APP"
       /usr/bin/open "$DEST_APP"
@@ -168,7 +237,7 @@ case "$MODE" in
     echo "Verified $APP_NAME is running (PID: $(pgrep -x "$APP_NAME" | tr '\n' ' '))"
     ;;
   *)
-    echo "usage: $0 [run|--build-only|--debug|--logs|--telemetry|--verify]" >&2
+    echo "usage: $0 [run|--test|--build-only|--release|--install|--debug|--logs|--telemetry|--verify]" >&2
     exit 2
     ;;
 esac

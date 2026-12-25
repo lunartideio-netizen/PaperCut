@@ -7,9 +7,21 @@ public struct TimeIntervalRange: Sendable, Equatable, Hashable, Codable {
     public var end: Double
 
     public init(start: Double, end: Double) {
-        let clampedStart = max(0, start)
+        let clampedStart = start.isFinite ? max(0, start) : 0
+        let safeEnd = end.isFinite ? end : clampedStart
         self.start = clampedStart
-        self.end = max(clampedStart, end)
+        self.end = max(clampedStart, safeEnd)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case start, end
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let s = try c.decodeIfPresent(Double.self, forKey: .start) ?? 0
+        let e = try c.decodeIfPresent(Double.self, forKey: .end) ?? s
+        self.init(start: s, end: e)
     }
 
     public var duration: Double {
@@ -141,13 +153,32 @@ public struct SilenceGap: Identifiable, Sendable, Equatable, Hashable, Codable {
         manualEndDelta: Double = 0
     ) {
         self.id = id
-        self.rawStart = max(0, rawStart)
-        self.rawEnd = max(self.rawStart, rawEnd)
-        self.effectiveStart = max(self.rawStart, effectiveStart)
-        self.effectiveEnd = max(self.effectiveStart, min(self.rawEnd, effectiveEnd))
+        self.rawStart = rawStart.isFinite ? max(0, rawStart) : 0
+        self.rawEnd = rawEnd.isFinite ? max(self.rawStart, rawEnd) : self.rawStart
+        let safeEffStart = effectiveStart.isFinite ? effectiveStart : self.rawStart
+        let safeEffEnd = effectiveEnd.isFinite ? effectiveEnd : self.rawEnd
+        self.effectiveStart = min(self.rawEnd, max(self.rawStart, safeEffStart))
+        self.effectiveEnd = max(self.effectiveStart, min(self.rawEnd, safeEffEnd))
         self.isCut = isCut
-        self.manualStartDelta = manualStartDelta
-        self.manualEndDelta = manualEndDelta
+        self.manualStartDelta = manualStartDelta.isFinite ? manualStartDelta : 0
+        self.manualEndDelta = manualEndDelta.isFinite ? manualEndDelta : 0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, rawStart, rawEnd, effectiveStart, effectiveEnd, isCut, manualStartDelta, manualEndDelta
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        let rs = try c.decodeIfPresent(Double.self, forKey: .rawStart) ?? 0
+        let re = try c.decodeIfPresent(Double.self, forKey: .rawEnd) ?? rs
+        let es = try c.decodeIfPresent(Double.self, forKey: .effectiveStart) ?? rs
+        let ee = try c.decodeIfPresent(Double.self, forKey: .effectiveEnd) ?? re
+        let cut = try c.decodeIfPresent(Bool.self, forKey: .isCut) ?? true
+        let ms = try c.decodeIfPresent(Double.self, forKey: .manualStartDelta) ?? 0
+        let me = try c.decodeIfPresent(Double.self, forKey: .manualEndDelta) ?? 0
+        self.init(id: id, rawStart: rs, rawEnd: re, effectiveStart: es, effectiveEnd: ee, isCut: cut, manualStartDelta: ms, manualEndDelta: me)
     }
 
     public var rawDuration: Double {
@@ -188,9 +219,14 @@ public enum ManuscriptToken: Identifiable, Sendable, Equatable {
         case .silence(let s): return s.rawEnd
         }
     }
+
+    public var isSilence: Bool {
+        if case .silence = self { return true }
+        return false
+    }
 }
 
-/// 按自然停顿分段的稿纸段落（左侧显示起始时间码）
+/// 按自然停顿分段的稿纸段落（ID 优先锚定首词 UUID，避免调整气口阈值导致 LazyVStack 段落整块销毁重建）
 public struct ManuscriptParagraph: Identifiable, Sendable, Equatable {
     public let id: String
     public let startTime: Double
@@ -199,13 +235,75 @@ public struct ManuscriptParagraph: Identifiable, Sendable, Equatable {
     public init(id: String? = nil, startTime: Double, tokens: [ManuscriptToken]) {
         if let id {
             self.id = id
+        } else if let firstWordID = tokens.compactMap({ tok -> UUID? in
+            if case .word(let w) = tok { return w.id }
+            return nil
+        }).first {
+            self.id = "para-w-\(firstWordID.uuidString)"
         } else if let firstID = tokens.first?.id.uuidString {
-            self.id = "para-\(firstID)"
+            self.id = "para-s-\(firstID)"
         } else {
             self.id = String(format: "para-%.3f", startTime)
         }
         self.startTime = startTime
         self.tokens = tokens
+    }
+}
+
+/// 口播切气口三档节奏预设（归属 PaperCutCore 领域模型，支持直接单测）
+public enum SilenceRhythmPreset: String, CaseIterable, Identifiable, Sendable, Equatable {
+    case compact
+    case standard
+    case relaxed
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .compact: return "紧凑"
+        case .standard: return "标准"
+        case .relaxed: return "宽松"
+        }
+    }
+
+    public var detailLabel: String {
+        switch self {
+        case .compact: return "强节奏 · 停顿 ≥0.30s 即切"
+        case .standard: return "推荐平衡 · 停顿 ≥0.45s 切"
+        case .relaxed: return "自然呼吸 · 停顿 ≥0.65s 切"
+        }
+    }
+
+    public var thresholdDB: Double {
+        switch self {
+        case .compact: return -32
+        case .standard: return -35
+        case .relaxed: return -38
+        }
+    }
+
+    public var minDuration: Double {
+        switch self {
+        case .compact: return 0.30
+        case .standard: return 0.45
+        case .relaxed: return 0.65
+        }
+    }
+
+    public var paddingMs: Double {
+        switch self {
+        case .compact: return 55
+        case .standard: return 80
+        case .relaxed: return 110
+        }
+    }
+
+    public static func matching(_ settings: SilenceSettings) -> SilenceRhythmPreset? {
+        allCases.first { preset in
+            abs(settings.thresholdDB - preset.thresholdDB) < 0.8
+                && abs(settings.minDuration - preset.minDuration) < 0.03
+                && abs(settings.paddingMs - preset.paddingMs) < 6
+        }
     }
 }
 
@@ -222,10 +320,24 @@ public struct SilenceSettings: Sendable, Equatable, Codable {
         paddingMs: Double = 80.0,
         autoCutSilences: Bool = true
     ) {
-        self.thresholdDB = thresholdDB
-        self.minDuration = minDuration
-        self.paddingMs = paddingMs
+        self.thresholdDB = thresholdDB.isFinite ? max(-60, min(-10, thresholdDB)) : -35.0
+        self.minDuration = minDuration.isFinite ? max(0.10, min(3.0, minDuration)) : 0.45
+        self.paddingMs = paddingMs.isFinite ? max(0, min(400, paddingMs)) : 80.0
         self.autoCutSilences = autoCutSilences
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case thresholdDB, minDuration, paddingMs, autoCutSilences
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            thresholdDB: try c.decodeIfPresent(Double.self, forKey: .thresholdDB) ?? -35.0,
+            minDuration: try c.decodeIfPresent(Double.self, forKey: .minDuration) ?? 0.45,
+            paddingMs: try c.decodeIfPresent(Double.self, forKey: .paddingMs) ?? 80.0,
+            autoCutSilences: try c.decodeIfPresent(Bool.self, forKey: .autoCutSilences) ?? true
+        )
     }
 }
 
@@ -253,8 +365,23 @@ public struct AutoCleanSettings: Sendable, Equatable, Codable {
         self.autoCutRetakes = autoCutRetakes
         self.autoCutFillers = autoCutFillers
         self.fillerWords = fillerWords
-        self.wordCutPaddingMs = max(0, min(120, wordCutPaddingMs))
-        self.audioCrossfadeMs = max(0, min(50, audioCrossfadeMs))
+        self.wordCutPaddingMs = wordCutPaddingMs.isFinite ? max(0, min(120, wordCutPaddingMs)) : 35.0
+        self.audioCrossfadeMs = audioCrossfadeMs.isFinite ? max(0, min(50, audioCrossfadeMs)) : 15.0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case autoCutRetakes, autoCutFillers, fillerWords, wordCutPaddingMs, audioCrossfadeMs
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            autoCutRetakes: try c.decodeIfPresent(Bool.self, forKey: .autoCutRetakes) ?? true,
+            autoCutFillers: try c.decodeIfPresent(Bool.self, forKey: .autoCutFillers) ?? true,
+            fillerWords: try c.decodeIfPresent([String].self, forKey: .fillerWords) ?? Self.defaultFillerWords,
+            wordCutPaddingMs: try c.decodeIfPresent(Double.self, forKey: .wordCutPaddingMs) ?? 35.0,
+            audioCrossfadeMs: try c.decodeIfPresent(Double.self, forKey: .audioCrossfadeMs) ?? 15.0
+        )
     }
 }
 
@@ -341,6 +468,18 @@ public struct SubtitleSettings: Sendable, Equatable, Codable {
     ) {
         self.punctuationPolicy = punctuationPolicy
         self.maxCharsPerLine = max(6, min(40, maxCharsPerLine))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case punctuationPolicy, maxCharsPerLine
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            punctuationPolicy: try c.decodeIfPresent(PunctuationPolicy.self, forKey: .punctuationPolicy) ?? .stripTrailingCommaPeriod,
+            maxCharsPerLine: try c.decodeIfPresent(Int.self, forKey: .maxCharsPerLine) ?? 18
+        )
     }
 
     public static func recommendedMaxChars(isVertical: Bool) -> Int {

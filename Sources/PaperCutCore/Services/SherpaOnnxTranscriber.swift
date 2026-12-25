@@ -119,34 +119,49 @@ public struct SherpaOnnxTranscriber: TranscriberProtocol {
         let totalFrames = Int(inFile.length)
         guard totalFrames > 320, sampleRate > 8_000 else { return [] }
 
-        guard let fullBuffer = AVAudioPCMBuffer(
-            pcmFormat: format,
-            frameCapacity: AVAudioFrameCount(totalFrames)
-        ) else {
-            throw PaperCutDomainError.emptyOrCorruptedMedia
-        }
-        try inFile.read(into: fullBuffer)
-        guard let samples = fullBuffer.floatChannelData?[0] else {
-            throw PaperCutDomainError.emptyOrCorruptedMedia
-        }
-        let actualFrames = Int(fullBuffer.frameLength)
-
-        // 按 20ms 桶扫描声学能量，找出有人声区间并在停顿处切分为 <= 18.5s 的自然语段
+        // 流式按 20ms 桶扫描声学能量（仅需固定 ~64KB 缓冲，避免 2 小时音频一次申请 460MB 内存）
         let binSamples = max(1, Int(sampleRate * 0.02))
-        let binCount = (actualFrames + binSamples - 1) / binSamples
-        var binRMSDB = [Float](repeating: -80.0, count: binCount)
+        let expectedBins = (totalFrames + binSamples - 1) / binSamples
+        var binRMSDB: [Float] = []
+        binRMSDB.reserveCapacity(expectedBins)
 
-        for b in 0..<binCount {
-            let s = b * binSamples
-            let e = min(actualFrames, s + binSamples)
-            var sumSq: Double = 0
-            for idx in s..<e {
-                let v = Double(samples[idx])
-                sumSq += v * v
-            }
-            let rms = sqrt(sumSq / Double(max(1, e - s)))
-            binRMSDB[b] = Float(20.0 * log10(max(rms, 1.0e-5)))
+        let readChunkCapacity: AVAudioFrameCount = 16_000
+        guard let readBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: readChunkCapacity) else {
+            throw PaperCutDomainError.emptyOrCorruptedMedia
         }
+
+        var actualFrames = 0
+        var curBinSumSq: Double = 0
+        var curBinCount = 0
+
+        inFile.framePosition = 0
+        while inFile.framePosition < inFile.length {
+            try Task.checkCancellation()
+            readBuf.frameLength = 0
+            try inFile.read(into: readBuf, frameCount: readChunkCapacity)
+            let count = Int(readBuf.frameLength)
+            guard count > 0, let ptr = readBuf.floatChannelData?[0] else { break }
+            actualFrames += count
+
+            for i in 0..<count {
+                let v = Double(ptr[i])
+                curBinSumSq += v * v
+                curBinCount += 1
+                if curBinCount == binSamples {
+                    let rms = sqrt(curBinSumSq / Double(binSamples))
+                    binRMSDB.append(Float(20.0 * log10(max(rms, 1.0e-5))))
+                    curBinSumSq = 0
+                    curBinCount = 0
+                }
+            }
+        }
+        if curBinCount > 0 {
+            let rms = sqrt(curBinSumSq / Double(curBinCount))
+            binRMSDB.append(Float(20.0 * log10(max(rms, 1.0e-5))))
+        }
+
+        let binCount = binRMSDB.count
+        guard actualFrames > 320, binCount > 0 else { return [] }
 
         // 动态底噪阈值：兼容小音量口播录音
         let sortedDB = binRMSDB.sorted()
@@ -237,10 +252,22 @@ public struct SherpaOnnxTranscriber: TranscriberProtocol {
             if syntheticLeadZeros > 0 {
                 outPtr.initialize(repeating: 0, count: syntheticLeadZeros)
             }
-            outPtr.advanced(by: syntheticLeadZeros).update(
-                from: samples.advanced(by: rawStartFrame),
-                count: copiedCount
-            )
+            inFile.framePosition = AVAudioFramePosition(rawStartFrame)
+            var remainingToCopy = copiedCount
+            var writeOffset = syntheticLeadZeros
+            while remainingToCopy > 0 {
+                let step = min(Int(readChunkCapacity), remainingToCopy)
+                readBuf.frameLength = 0
+                try inFile.read(into: readBuf, frameCount: AVAudioFrameCount(step))
+                let got = Int(readBuf.frameLength)
+                guard got > 0, let srcPtr = readBuf.floatChannelData?[0] else { break }
+                outPtr.advanced(by: writeOffset).update(from: srcPtr, count: got)
+                writeOffset += got
+                remainingToCopy -= got
+            }
+            if writeOffset < totalOutFrames {
+                outPtr.advanced(by: writeOffset).initialize(repeating: 0, count: totalOutFrames - writeOffset)
+            }
 
             let chunkURL = outputDirectory.appendingPathComponent(String(format: "chunk_%04d.wav", idx))
             let outFile = try AVAudioFile(
@@ -331,42 +358,50 @@ public struct SherpaOnnxTranscriber: TranscriberProtocol {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        let cancelBox = SherpaProcessCancelBox(process: proc)
+        let guardBox = SubprocessRunner.CancelGuard()
 
         return try await withTaskCancellationHandler {
-            try proc.run()
+            try guardBox.launch(proc)
+            defer { guardBox.markFinished() }
 
             // 后台排空 stderr 防止长批次日志撑满 64KB 管道缓冲引起死锁
-            let stderrTask = Task.detached {
+            let stderrTask = Task.detached(priority: .utility) {
                 errPipe.fileHandleForReading.readDataToEndOfFile()
             }
 
             var parsedLines: [SherpaJSONLine] = []
             parsedLines.reserveCapacity(chunks.count)
+            var wasCancelled = false
 
-            for try await rawLine in outPipe.fileHandleForReading.bytes.lines {
-                if Task.isCancelled {
-                    cancelBox.terminate()
-                    throw CancellationError()
+            do {
+                for try await rawLine in outPipe.fileHandleForReading.bytes.lines {
+                    if Task.isCancelled {
+                        wasCancelled = true
+                        guardBox.cancel()
+                        break
+                    }
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard trimmed.first == "{", trimmed.last == "}",
+                          let data = trimmed.data(using: .utf8),
+                          let decoded = try? JSONDecoder().decode(SherpaJSONLine.self, from: data) else {
+                        continue
+                    }
+                    parsedLines.append(decoded)
+                    onChunkFinished(parsedLines.count)
                 }
-                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard trimmed.first == "{", trimmed.last == "}",
-                      let data = trimmed.data(using: .utf8),
-                      let decoded = try? JSONDecoder().decode(SherpaJSONLine.self, from: data) else {
-                    continue
-                }
-                parsedLines.append(decoded)
-                onChunkFinished(parsedLines.count)
+            } catch is CancellationError {
+                wasCancelled = true
+                guardBox.cancel()
             }
 
+            let status = await SubprocessRunner.waitUntilExitAsync(proc)
             let errData = await stderrTask.value
-            proc.waitUntilExit()
 
-            if Task.isCancelled {
+            if wasCancelled || Task.isCancelled {
                 throw CancellationError()
             }
-            guard proc.terminationStatus == 0 else {
-                let errLog = String(data: errData, encoding: .utf8) ?? "exit \(proc.terminationStatus)"
+            guard status == 0 else {
+                let errLog = String(data: errData, encoding: .utf8) ?? "exit \(status)"
                 throw PaperCutDomainError.externalModelInferenceFailed(reason: String(errLog.suffix(400)))
             }
 
@@ -377,7 +412,7 @@ public struct SherpaOnnxTranscriber: TranscriberProtocol {
             }
             return batchWords
         } onCancel: {
-            cancelBox.terminate()
+            guardBox.cancel()
         }
     }
 
@@ -532,7 +567,7 @@ public struct SherpaOnnxTranscriber: TranscriberProtocol {
                     continue
                 }
             }
-            let lastCharPos = min(charToTimingIndex.count - 1, max(firstCharPos, firstCharPos + max(1, matchedLen) - 1))
+            let lastCharPos = min(charToTimingIndex.count - 1, max(firstCharPos, scanPos - 1))
             let startTiming = charTimings[charToTimingIndex[min(firstCharPos, charToTimingIndex.count - 1)]]
             let endTiming = charTimings[charToTimingIndex[lastCharPos]]
 
@@ -555,7 +590,7 @@ public struct SherpaOnnxTranscriber: TranscriberProtocol {
     private static func normalizeChronology(_ words: [TranscriptWord], maxDuration: Double) -> [TranscriptWord] {
         guard !words.isEmpty else { return [] }
         let sorted = words.sorted {
-            if abs($0.start - $1.start) > 0.001 { return $0.start < $1.start }
+            if $0.start != $1.start { return $0.start < $1.start }
             return $0.end < $1.end
         }
         let upper = maxDuration > 0 ? maxDuration : (sorted.last?.end ?? 0)
@@ -568,13 +603,5 @@ public struct SherpaOnnxTranscriber: TranscriberProtocol {
             result.append(w)
         }
         return result
-    }
-}
-
-private final class SherpaProcessCancelBox: @unchecked Sendable {
-    private let process: Process
-    init(process: Process) { self.process = process }
-    func terminate() {
-        if process.isRunning { process.terminate() }
     }
 }
