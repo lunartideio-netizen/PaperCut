@@ -50,6 +50,84 @@ private enum HomeArtworkCache {
     }
 }
 
+/// 3D 纸卡翻面交互视图：单参数 Animatable 驱动 Y 轴 180° 连续翻转，90° 侧身瞬间零重影无缝交接，支持中途打断回弹
+private struct PaperFlipDropCard: View, @MainActor Animatable {
+    var flipProgress: Double
+    let idleImage: NSImage?
+    let activeImage: NSImage?
+    let idleSize: CGSize
+    let activeSize: CGSize
+    let palette: PaperCutPalette
+    let reduceMotion: Bool
+
+    var animatableData: Double {
+        get { flipProgress }
+        set { flipProgress = newValue }
+    }
+
+    var body: some View {
+        let clamped = min(max(flipProgress, 0), 1)
+        let angle = flipProgress * 180.0
+        let showingBack = angle >= 90.0
+        // 翻转中途微抬（像拿起纸卡翻面），翻正后轻稳落位
+        let midFlipLift = sin(clamped * .pi)
+        let scale = reduceMotion ? 1.0 : (1.0 + 0.055 * midFlipLift + 0.025 * clamped)
+        let shadowAlpha = reduceMotion ? 0.0 : (0.09 * midFlipLift + 0.04 * clamped)
+
+        ZStack {
+            // 正面：折纸胶片口袋（0° → 90° 侧身隐去）
+            Group {
+                if let idleImage {
+                    Image(nsImage: idleImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .antialiased(true)
+                        .scaledToFit()
+                        .frame(maxWidth: idleSize.width, maxHeight: idleSize.height)
+                } else {
+                    Image(systemName: "plus")
+                        .font(.system(size: 32, weight: .light))
+                        .foregroundStyle(palette.inkSecondary)
+                }
+            }
+            .opacity(reduceMotion ? (1.0 - clamped) : (showingBack ? 0.0 : 1.0))
+            .rotation3DEffect(
+                .degrees(reduceMotion ? 0 : angle),
+                axis: (x: 0, y: 1, z: 0),
+                perspective: 0.42
+            )
+
+            // 背面：纸剪交叉丝带 +（-90° → 0° 迎面旋出）
+            Group {
+                if let activeImage {
+                    Image(nsImage: activeImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .antialiased(true)
+                        .scaledToFit()
+                        .frame(maxWidth: activeSize.width, maxHeight: activeSize.height)
+                } else {
+                    Image(systemName: "plus")
+                        .font(.system(size: 34, weight: .regular))
+                        .foregroundStyle(palette.accent)
+                }
+            }
+            .opacity(reduceMotion ? clamped : (showingBack ? 1.0 : 0.0))
+            .rotation3DEffect(
+                .degrees(reduceMotion ? 0 : (angle - 180.0)),
+                axis: (x: 0, y: 1, z: 0),
+                perspective: 0.42
+            )
+        }
+        .scaleEffect(scale)
+        .shadow(
+            color: palette.inkPrimary.opacity(palette.isDark ? shadowAlpha * 1.4 : shadowAlpha),
+            radius: 14,
+            y: 7
+        )
+    }
+}
+
 /// 根视图：一体化无框顶栏 + 错误恢复与模型状态栏 + A+C 融合工作区
 public struct ContentView: View {
     @Bindable var store: EditorStore
@@ -567,48 +645,30 @@ public struct ContentView: View {
                                 store.promptOpenMediaPanel()
                             }
                         } label: {
-                            ZStack {
-                                if let idleImg = HomeArtworkCache.dropIdle(isDark: palette.isDark) {
-                                    Image(nsImage: idleImg)
-                                        .resizable()
-                                        .interpolation(.high)
-                                        .antialiased(true)
-                                        .scaledToFit()
-                                        .frame(
-                                            maxWidth: hasRecentProjects ? 176 : 276,
-                                            maxHeight: hasRecentProjects ? 138 : 216
-                                        )
-                                        .opacity(showActiveArtwork ? 0 : 1)
-                                        .scaleEffect(showActiveArtwork ? 0.96 : 1.0)
-                                } else {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 32, weight: .light))
-                                        .foregroundStyle(palette.inkSecondary)
-                                        .opacity(showActiveArtwork ? 0 : 1)
-                                }
-
-                                if let activeImg = HomeArtworkCache.dropActive(isDark: palette.isDark) {
-                                    Image(nsImage: activeImg)
-                                        .resizable()
-                                        .interpolation(.high)
-                                        .antialiased(true)
-                                        .scaledToFit()
-                                        .frame(
-                                            maxWidth: hasRecentProjects ? 158 : 246,
-                                            maxHeight: hasRecentProjects ? 138 : 216
-                                        )
-                                        .opacity(showActiveArtwork ? 1 : 0)
-                                        .scaleEffect(showActiveArtwork ? 1.03 : 0.96)
-                                } else {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 34, weight: .regular))
-                                        .foregroundStyle(palette.accent)
-                                        .opacity(showActiveArtwork ? 1 : 0)
-                                }
-                            }
+                            PaperFlipDropCard(
+                                flipProgress: showActiveArtwork ? 1.0 : 0.0,
+                                idleImage: HomeArtworkCache.dropIdle(isDark: palette.isDark),
+                                activeImage: HomeArtworkCache.dropActive(isDark: palette.isDark),
+                                idleSize: CGSize(
+                                    width: hasRecentProjects ? 176 : 276,
+                                    height: hasRecentProjects ? 138 : 216
+                                ),
+                                activeSize: CGSize(
+                                    width: hasRecentProjects ? 158 : 246,
+                                    height: hasRecentProjects ? 138 : 216
+                                ),
+                                palette: palette,
+                                reduceMotion: reduceMotion
+                            )
+                            .animation(
+                                reduceMotion
+                                    ? .easeInOut(duration: 0.18)
+                                    : .spring(response: 0.56, dampingFraction: 0.78, blendDuration: 0.15),
+                                value: showActiveArtwork
+                            )
                             .frame(
-                                maxWidth: hasRecentProjects ? 420 : 500,
-                                minHeight: hasRecentProjects ? 148 : 236
+                                maxWidth: hasRecentProjects ? 320 : 380,
+                                minHeight: hasRecentProjects ? 156 : 244
                             )
                             .contentShape(Rectangle())
                             .overlay(
@@ -618,7 +678,6 @@ public struct ContentView: View {
                                         lineWidth: 1.5
                                     )
                             )
-                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: showActiveArtwork)
                         }
                         .buttonStyle(.plain)
                         .disabled(store.isProcessingMedia)
