@@ -548,7 +548,7 @@ public struct ContentView: View {
         }
     }
 
-    // MARK: - 3. 首页（无缝同底色双态插画导入区 + 主次分明的最近粗剪区）
+    // MARK: - 3. 首页（无记录时纯净单中心双态插画；有记录时自动切换紧凑顶部 + 最近工程列表）
 
     private var emptyDropZoneCanvas: some View {
         let showActiveArtwork = isDropHovered || isDropTargeted || store.isProcessingMedia
@@ -558,10 +558,9 @@ public struct ContentView: View {
             ScrollView {
                 VStack(spacing: 0) {
                     if !hasRecentProjects {
-                        Spacer(minLength: 28)
+                        Spacer(minLength: 24)
                     }
 
-                    // 1. 视觉主角：无缝双态导入区（空列表时大比例居中，有列表时自动收紧凑让位）
                     VStack(spacing: 14) {
                         Button {
                             if !store.isProcessingMedia {
@@ -576,8 +575,8 @@ public struct ContentView: View {
                                         .antialiased(true)
                                         .scaledToFit()
                                         .frame(
-                                            maxWidth: hasRecentProjects ? 186 : 268,
-                                            maxHeight: hasRecentProjects ? 146 : 210
+                                            maxWidth: hasRecentProjects ? 176 : 276,
+                                            maxHeight: hasRecentProjects ? 138 : 216
                                         )
                                         .opacity(showActiveArtwork ? 0 : 1)
                                         .scaleEffect(showActiveArtwork ? 0.96 : 1.0)
@@ -595,8 +594,8 @@ public struct ContentView: View {
                                         .antialiased(true)
                                         .scaledToFit()
                                         .frame(
-                                            maxWidth: hasRecentProjects ? 168 : 238,
-                                            maxHeight: hasRecentProjects ? 146 : 210
+                                            maxWidth: hasRecentProjects ? 158 : 246,
+                                            maxHeight: hasRecentProjects ? 138 : 216
                                         )
                                         .opacity(showActiveArtwork ? 1 : 0)
                                         .scaleEffect(showActiveArtwork ? 1.03 : 0.96)
@@ -608,8 +607,8 @@ public struct ContentView: View {
                                 }
                             }
                             .frame(
-                                maxWidth: hasRecentProjects ? 420 : 480,
-                                minHeight: hasRecentProjects ? 156 : 226
+                                maxWidth: hasRecentProjects ? 420 : 500,
+                                minHeight: hasRecentProjects ? 148 : 236
                             )
                             .contentShape(Rectangle())
                             .overlay(
@@ -662,29 +661,18 @@ public struct ContentView: View {
                         }
                     }
                     .frame(maxWidth: 680)
-                    .padding(.top, hasRecentProjects ? 20 : 0)
+                    .padding(.top, hasRecentProjects ? 24 : 0)
+                    .padding(.bottom, hasRecentProjects ? 24 : 44)
 
-                    if !hasRecentProjects {
-                        Spacer(minLength: 20)
-
-                        Rectangle()
-                            .fill(palette.hairline)
-                            .frame(width: 220, height: 1)
-                            .padding(.bottom, 22)
+                    if hasRecentProjects {
+                        recentProjectsSection
+                            .frame(maxWidth: 680)
                     } else {
-                        Spacer().frame(height: 22)
-                    }
-
-                    // 2. 次级区域：最近粗剪工程（空态缩小至主角约 50% 尺寸，主次分明）
-                    recentProjectsSection
-                        .frame(maxWidth: 680)
-
-                    if !hasRecentProjects {
-                        Spacer(minLength: 32)
+                        Spacer(minLength: 24)
                     }
                 }
                 .padding(.horizontal, 36)
-                .padding(.bottom, hasRecentProjects ? 36 : 12)
+                .padding(.bottom, hasRecentProjects ? 36 : 0)
                 .frame(maxWidth: .infinity, minHeight: geo.size.height)
             }
         }

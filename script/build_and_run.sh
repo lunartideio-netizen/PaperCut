@@ -218,7 +218,7 @@ case "$MODE" in
       [[ -x "$LSREGISTER" ]] && "$LSREGISTER" -f "$DEST_APP" >/dev/null 2>&1 || true
       rm -rf "$DIST_DIR"
       echo "Installed Release app to $DEST_APP and symlinked /Applications/$APP_NAME.app"
-      /usr/bin/open "/Applications/$APP_NAME.app"
+      /usr/bin/open "$DEST_APP"
     else
       DEST_APP="/Applications/$APP_NAME.app"
       rm -rf "$DEST_APP"
